@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    use protocol::{Bounds, ExpectedForeground, Request, Response};
+    use protocol::{parse_expected_foreground, Bounds, Request, Response};
     use serde_json::{json, Value};
     use std::io::{self, BufRead, Write};
     use std::process::ExitCode;
@@ -103,14 +103,6 @@ fn main() -> std::process::ExitCode {
             }
         }
         allowed.map(PathBuf::from)
-    }
-
-    fn parse_expected_fg(params: &Value) -> Option<ExpectedForeground> {
-        let v = params.get("expectedForeground")?;
-        if v.is_null() {
-            return None;
-        }
-        serde_json::from_value(v.clone()).ok()
     }
 
     fn handle_request(
@@ -204,26 +196,42 @@ fn main() -> std::process::ExitCode {
                 };
                 let title = p.get("windowTitle").and_then(|v| v.as_str());
                 match win32::focus_window(app, title) {
-                    Some(obs) => {
+                    win32::FocusResult::Focused(obs) => {
                         Response::ok(id, json!({ "performed": true, "observedForeground": obs }))
                     }
-                    None => {
+                    win32::FocusResult::NotFound => {
                         Response::err(id, "window_not_found", format!("No window matched {app}"))
                     }
+                    win32::FocusResult::FocusBlocked {
+                        target_hwnd,
+                        target_app,
+                        observed,
+                    } => Response::err_with_result(
+                        id,
+                        "focus_failed",
+                        format!(
+                            "Foreground focus did not move to {target_app} (target hwnd={target_hwnd}, observed hwnd={}, app={})",
+                            observed.hwnd, observed.app_name
+                        ),
+                        json!({ "performed": false, "observedForeground": observed }),
+                    ),
                 }
             }
             "click" => {
                 let x = match p.get("x").and_then(|v| v.as_f64()) {
-                    Some(v) => v,
-                    None => return Response::err(id, "invalid_params", "click requires numeric x"),
+                    Some(v) if v.is_finite() => v,
+                    _ => return Response::err(id, "invalid_params", "click requires numeric x"),
                 };
                 let y = match p.get("y").and_then(|v| v.as_f64()) {
-                    Some(v) => v,
-                    None => return Response::err(id, "invalid_params", "click requires numeric y"),
+                    Some(v) if v.is_finite() => v,
+                    _ => return Response::err(id, "invalid_params", "click requires numeric y"),
                 };
                 let button = p.get("button").and_then(|v| v.as_str()).unwrap_or("left");
                 let count = p.get("clickCount").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-                let expected = parse_expected_fg(p);
+                let expected = match parse_expected_foreground(p) {
+                    Ok(exp) => exp,
+                    Err(msg) => return Response::err(id, "invalid_params", msg),
+                };
                 match input::click_atomic(x, y, button, count, expected.as_ref()) {
                     Ok((obs, elapsed_ms)) => Response::ok(
                         id,
@@ -252,7 +260,10 @@ fn main() -> std::process::ExitCode {
                     .get("pressEnter")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let expected = parse_expected_fg(p);
+                let expected = match parse_expected_foreground(p) {
+                    Ok(exp) => exp,
+                    Err(msg) => return Response::err(id, "invalid_params", msg),
+                };
                 match input::type_text_atomic(text, press_enter, expected.as_ref()) {
                     Ok((obs, elapsed_ms)) => Response::ok(
                         id,
@@ -287,7 +298,10 @@ fn main() -> std::process::ExitCode {
                         "press_keys requires a non-empty keys array",
                     );
                 }
-                let expected = parse_expected_fg(p);
+                let expected = match parse_expected_foreground(p) {
+                    Ok(exp) => exp,
+                    Err(msg) => return Response::err(id, "invalid_params", msg),
+                };
                 match input::press_keys_atomic(&keys, expected.as_ref()) {
                     Ok((obs, elapsed_ms)) => Response::ok(
                         id,
@@ -304,7 +318,10 @@ fn main() -> std::process::ExitCode {
             "scroll" => {
                 let dx = p.get("deltaX").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                 let dy = p.get("deltaY").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let expected = parse_expected_fg(p);
+                let expected = match parse_expected_foreground(p) {
+                    Ok(exp) => exp,
+                    Err(msg) => return Response::err(id, "invalid_params", msg),
+                };
                 match input::scroll_atomic(dx, dy, expected.as_ref()) {
                     Ok((obs, cursor_pinned, elapsed_ms)) => Response::ok(
                         id,

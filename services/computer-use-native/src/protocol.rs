@@ -76,13 +76,48 @@ pub struct ForegroundInfo {
     pub bounds: Bounds,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExpectedForeground {
     pub hwnd: Option<u64>,
     pub pid: Option<u32>,
     pub app_name: Option<String>,
     pub window_title: Option<String>,
+}
+
+/// Parses an optional `expectedForeground` guard from request `params`.
+///
+/// Fails closed: a missing or `null` value means unguarded (`Ok(None)`), whereas any
+/// supplied non-object, unknown field, wrong field type, or empty guard with no effective
+/// constraints returns `Err` so the caller receives `invalid_params` instead of silently
+/// bypassing foreground verification.
+pub fn parse_expected_foreground(params: &Value) -> Result<Option<ExpectedForeground>, String> {
+    let Some(value) = params.get("expectedForeground") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    if !value.is_object() {
+        return Err("expectedForeground must be an object".into());
+    }
+    let parsed: ExpectedForeground = serde_json::from_value(value.clone())
+        .map_err(|err| format!("invalid expectedForeground: {err}"))?;
+    let has_app = parsed
+        .app_name
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_title = parsed
+        .window_title
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if parsed.hwnd.is_none() && parsed.pid.is_none() && !has_app && !has_title {
+        return Err(
+            "expectedForeground must specify at least one of hwnd, pid, appName, or windowTitle"
+                .into(),
+        );
+    }
+    Ok(Some(parsed))
 }
 
 /// Pure TOCTOU check executed immediately before `SendInput`.
@@ -226,5 +261,41 @@ mod foreground_match_tests {
         };
         assert!(foreground_matches(&observed("Notes.EXE"), &expected));
         assert!(!foreground_matches(&observed("Notepad.exe"), &expected));
+    }
+
+    #[test]
+    fn parse_expected_foreground_fails_closed_on_malformed_guards() {
+        assert_eq!(parse_expected_foreground(&serde_json::json!({})), Ok(None));
+        assert_eq!(
+            parse_expected_foreground(&serde_json::json!({ "expectedForeground": null })),
+            Ok(None)
+        );
+        assert!(parse_expected_foreground(&serde_json::json!({
+            "expectedForeground": { "appName": "notepad.exe", "pid": 42 }
+        }))
+        .unwrap()
+        .is_some());
+
+        // Malformed values must return Err instead of silently becoming None.
+        assert!(parse_expected_foreground(&serde_json::json!({
+            "expectedForeground": "notepad.exe"
+        }))
+        .is_err());
+        assert!(parse_expected_foreground(&serde_json::json!({
+            "expectedForeground": { "pid": "not-a-number" }
+        }))
+        .is_err());
+        assert!(parse_expected_foreground(&serde_json::json!({
+            "expectedForeground": { "app": "notepad.exe" }
+        }))
+        .is_err());
+        assert!(parse_expected_foreground(&serde_json::json!({
+            "expectedForeground": {}
+        }))
+        .is_err());
+        assert!(parse_expected_foreground(&serde_json::json!({
+            "expectedForeground": { "appName": "   " }
+        }))
+        .is_err());
     }
 }

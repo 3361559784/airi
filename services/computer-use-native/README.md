@@ -89,7 +89,7 @@ Response on failure:
 | `observe_windows` | `limit` (default 24, clamped 1..200), `app` (optional substring filter) | `{ frontmostAppName, frontmostWindowTitle, frontmostPid, frontmostHwnd, windows: [{ id: "hwnd:<n>", hwnd, pid, appName, title, bounds, isOnScreen, isMinimized }], elapsedMs }`. Cloaked, untitled, and non-minimized zero-size windows are skipped. |
 | `capture_uia` | `pid` (optional), `maxDepth` (default 6, clamped 1..15), `maxNodes` (default 120, clamped 1..1000) | `{ pid, appName, windowTitle, root: UiaNode, nodeCount, truncated, maxDepth, elapsedMs }`. |
 | `screenshot` | `outPath` (optional PNG path), `deltaOnly` (default `false`), `lastDigest` (optional hex SHA-256), `roiBounds` (optional `Bounds`) | `{ backend, unchanged, digest, path?, width, height, dirtyRects: Bounds[], dirtyAreaRatio, elapsedMs }`. |
-| `focus_app` | `app` (required), `windowTitle` (optional substring) | `{ performed: true, observedForeground }`. Restores the window if minimized, calls `SetForegroundWindow`, waits 40 ms, and reports the foreground it observes. |
+| `focus_app` | `app` (required), `windowTitle` (optional substring) | `{ performed: true, observedForeground }`. Restores the window if minimized, calls `SetForegroundWindow`, waits 40 ms, and verifies that the live foreground HWND matches the target (failing with `focus_failed` and `performed: false` if Windows blocked focus). |
 | `click` | `x`, `y` (virtual-screen pixels), `button` (`left` default, `right`, `middle`), `clickCount` (default 1, clamped 1..3), `expectedForeground` (optional) | `{ performed: true, observedForeground, elapsedMs }`. |
 | `type_text` | `text` (UTF-16 code units, any Unicode), `pressEnter` (default `false`), `expectedForeground` (optional) | `{ performed: true, observedForeground, elapsedMs }`. |
 | `press_keys` | `keys: string[]`, `expectedForeground` (optional) | `{ performed: true, observedForeground, elapsedMs }`. |
@@ -129,8 +129,9 @@ Every input method takes an optional `expectedForeground`:
 { "hwnd": 131234, "pid": 4242, "appName": "notepad", "windowTitle": "Untitled" }
 ```
 
-- Constraints are optional; every given field must match the window that is foreground **immediately before** the events are sent. `appName` matches case-insensitively as either the full name or the name with a trailing `.exe` removed from both sides (exact equality only — substring look-alikes such as `barcode.exe` do not satisfy `code`); `windowTitle` matches case-insensitively as a substring; `hwnd` and `pid` must be equal.
+- Constraints are optional; every given field must match the window that is foreground **immediately before** the events are sent. `appName` matches case-insensitively as either the full name or the name with a trailing `.exe` removed from both sides (exact equality only — substring look-alikes such as `barcode.exe` do not satisfy `code`); `windowTitle` matches case-insensitively as a substring; `hwnd` and `pid` must be equal. A supplied `expectedForeground` fails closed: non-objects, unknown fields, wrong types, or empty guards return `invalid_params` instead of silently bypassing foreground verification.
 - On a mismatch the call sends nothing and returns `ok: false`, `errorCode: "foreground_changed_toctou"`, `result: { performed: false, observedForeground }`.
+- When `click` carries an `expectedForeground` guard, the target `(x, y)` must also fall inside the verified foreground window's `bounds`; points outside those bounds are rejected with `click_outside_foreground` before `SendInput` runs.
 - All events of one call (`click`: optional move plus down/up pairs; `type_text`: Unicode key down/up pairs and optional Enter; `press_keys`: key-downs then key-ups in reverse) go out in a single `SendInput` call. If Windows accepts fewer events than offered, the call fails with `send_input_failed`.
 - `click` coordinates are virtual-screen pixels, normalized to the 0..65535 absolute range with `MOUSEEVENTF_VIRTUALDESK`, so negative-origin multi-monitor layouts work.
 - `scroll` uses `MOUSEEVENTF_WHEEL` / `MOUSEEVENTF_HWHEEL`. `cursorPinned: true` means the foreground window had usable bounds: the cursor was either already inside it, or was first moved to the window center.
@@ -145,7 +146,9 @@ Every input method takes an optional `expectedForeground`:
 | `invalid_params` | A required parameter is missing or has the wrong type. |
 | `unsupported_key` | `press_keys` got a key name it does not map. |
 | `foreground_changed_toctou` | The foreground window did not match `expectedForeground`; nothing was sent. |
+| `click_outside_foreground` | A guarded `click` targeted coordinates outside the verified foreground window bounds; nothing was sent. |
 | `window_not_found` | `focus_app` matched no window. |
+| `focus_failed` | `focus_app` found a window, but Windows did not move foreground focus to its HWND. |
 | `send_input_failed` | `SendInput` accepted fewer events than the call built. |
 | `uia_capture_failed` | UI Automation could not open or walk the target window. |
 | `screenshot_failed` | Both the DXGI path and the GDI fallback failed to produce a frame. |

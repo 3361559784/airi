@@ -79,6 +79,17 @@ fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
     Ok(())
 }
 
+pub fn click_point_allowed(x: f64, y: f64, bounds: &Bounds) -> bool {
+    if !x.is_finite() || !y.is_finite() || bounds.width <= 0 || bounds.height <= 0 {
+        return false;
+    }
+    let left = bounds.x as f64;
+    let top = bounds.y as f64;
+    let right = left + bounds.width as f64;
+    let bottom = top + bounds.height as f64;
+    x >= left && x < right && y >= top && y < bottom
+}
+
 pub fn click_atomic(
     x: f64,
     y: f64,
@@ -89,6 +100,16 @@ pub fn click_atomic(
     let t0 = Instant::now();
     // Atomic check right before SendInput!
     let obs = verify_foreground(expected)?;
+    if expected.is_some() && !click_point_allowed(x, y, &obs.bounds) {
+        return Err(InputError {
+            code: "click_outside_foreground",
+            message: format!(
+                "Click target ({x}, {y}) is outside verified foreground window bounds ({}, {}, {}x{})",
+                obs.bounds.x, obs.bounds.y, obs.bounds.width, obs.bounds.height
+            ),
+            observed: obs,
+        });
+    }
     let (nx, ny) = normalize_virtual_coords(x, y);
     let (down, up) = match button {
         "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
@@ -341,6 +362,33 @@ mod tests {
         assert!(!point_in_bounds(
             0,
             0,
+            &Bounds {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0
+            }
+        ));
+    }
+
+    #[test]
+    fn click_point_allowed_rejects_outside_and_non_finite_points() {
+        let b = Bounds {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert!(click_point_allowed(-1920.0, 0.0, &b));
+        assert!(click_point_allowed(-1.0, 1079.9, &b));
+        assert!(!click_point_allowed(-1920.1, 100.0, &b));
+        assert!(!click_point_allowed(0.0, 100.0, &b));
+        assert!(!click_point_allowed(-500.0, 1080.0, &b));
+        assert!(!click_point_allowed(f64::NAN, 100.0, &b));
+        assert!(!click_point_allowed(f64::INFINITY, 100.0, &b));
+        assert!(!click_point_allowed(
+            10.0,
+            10.0,
             &Bounds {
                 x: 0,
                 y: 0,

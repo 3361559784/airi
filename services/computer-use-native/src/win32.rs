@@ -291,18 +291,34 @@ pub fn enumerate_windows(limit: usize, app_filter: Option<&str>) -> Vec<WindowRe
     ctx.out
 }
 
-pub fn focus_window(app: &str, window_title: Option<&str>) -> Option<ForegroundInfo> {
+pub enum FocusResult {
+    Focused(ForegroundInfo),
+    NotFound,
+    FocusBlocked {
+        target_hwnd: u64,
+        target_app: String,
+        observed: ForegroundInfo,
+    },
+}
+
+pub fn focus_reached_target(target_hwnd: u64, observed: &ForegroundInfo) -> bool {
+    target_hwnd != 0 && observed.hwnd == target_hwnd
+}
+
+pub fn focus_window(app: &str, window_title: Option<&str>) -> FocusResult {
     let candidates = enumerate_windows(64, Some(app));
     let title_needle = window_title
         .map(|t| t.trim().to_lowercase())
         .filter(|t| !t.is_empty());
-    let target = candidates.into_iter().find(|w| {
+    let Some(target) = candidates.into_iter().find(|w| {
         if let Some(ref needle) = title_needle {
             w.title.to_lowercase().contains(needle)
         } else {
             true
         }
-    })?;
+    }) else {
+        return FocusResult::NotFound;
+    };
     unsafe {
         let hwnd = HWND(target.hwnd as usize as *mut core::ffi::c_void);
         if IsIconic(hwnd).as_bool() {
@@ -311,5 +327,40 @@ pub fn focus_window(app: &str, window_title: Option<&str>) -> Option<ForegroundI
         let _ = SetForegroundWindow(hwnd);
     }
     std::thread::sleep(std::time::Duration::from_millis(40));
-    Some(get_foreground_raw())
+    let observed = get_foreground_raw();
+    if focus_reached_target(target.hwnd, &observed) {
+        FocusResult::Focused(observed)
+    } else {
+        FocusResult::FocusBlocked {
+            target_hwnd: target.hwnd,
+            target_app: target.app_name,
+            observed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Bounds;
+
+    #[test]
+    fn focus_reached_target_requires_matching_non_zero_hwnd() {
+        let obs = ForegroundInfo {
+            hwnd: 42,
+            pid: 100,
+            app_name: "notepad.exe".into(),
+            window_title: "Notes".into(),
+            bounds: Bounds::default(),
+        };
+        assert!(focus_reached_target(42, &obs));
+        assert!(!focus_reached_target(99, &obs));
+        assert!(!focus_reached_target(
+            0,
+            &ForegroundInfo {
+                hwnd: 0,
+                ..obs.clone()
+            }
+        ));
+    }
 }
