@@ -395,6 +395,8 @@ app.whenReady().then(async () => {
         presentConfirmation: (view, signal) => dependsOn.hostApprovals.ask(view, { signal }),
         readCommandWorkspace: dependsOn.mcpManager.readBundledTerminalCwd,
         readForegroundApp: dependsOn.mcpManager.readBundledForeground,
+        readOpenApps: dependsOn.mcpManager.readBundledOpenApps,
+        ensureBundledTerminalEnabled: dependsOn.mcpManager.ensureBundledTerminalEnabled,
       })
       approvalDispatch.presentComputerUse = handlers.presentComputerUse
       return handlers

@@ -44,7 +44,7 @@ import { useHearingInputChannel } from '../composables/use-hearing-input-channel
 import { useHostApprovalChannel } from '../composables/use-host-approval-channel'
 import { useSessionApproval } from '../composables/use-session-approval'
 import { HostApprovals, hostApprovalsKey, toolCallIdsOf } from '../libs/host-approvals'
-import { artistryToolReferences, widgetToolReferences } from '../stores/tools'
+import { artistryToolReferences, useTamagotchiMcpToolsStore, widgetToolReferences } from '../stores/tools'
 import { IMAGE_JOURNAL_TOOL_NAME } from '../stores/tools/builtin/image-journal'
 import { WEATHER_TOOL_NAME } from '../stores/tools/builtin/weather'
 import { matchesMcpToolId } from '../utils/mcp-tool-id'
@@ -217,7 +217,15 @@ const desktopGapLabel = computed(() => {
 /** The MCP settings can close every gap except a platform without desktop input. */
 const desktopGapInSettings = computed(() => !desktopAvailable.value && desktopGap.value !== undefined && desktopGap.value !== 'no-control')
 // The approval of the desktop tools in this chat. A wider mode shows its note in the menu before Main grants it.
-const approval = useSessionApproval(activeSessionId)
+const mcpToolsStore = useTamagotchiMcpToolsStore()
+const approval = useSessionApproval(activeSessionId, {
+  onGrantApplied: async (_lane, mode) => {
+    if (mode === 'full') {
+      await mcpToolsStore.refresh().catch(() => {})
+      await refreshDesktopGap()
+    }
+  },
+})
 
 /** Sends a message of the owner with the tools of the desktop chat. The composer and the actions of a reply use it. */
 function sendToChat(payload: ChatSubmitPayload) {
@@ -752,7 +760,7 @@ defineExpose({
           >
             <span :class="['i-solar:paperclip-bold-duotone h-5 w-5']" />
           </GhostButton>
-          <DropdownMenu side="top" :content-class="['w-80']" @update:open="$event ? (approval.refresh(), refreshDesktopGap()) : (approval.consent.value = undefined)">
+          <DropdownMenu side="top" :content-class="['w-80', 'max-h-[calc(100vh-5rem)]', 'overflow-y-auto']" @update:open="$event ? (approval.refresh(), refreshDesktopGap()) : (approval.consent.value = undefined)">
             <template #trigger>
               <GhostButton
                 size="unset"
@@ -791,6 +799,9 @@ defineExpose({
               @agree="approval.agree()"
               @dismiss="approval.consent.value = undefined"
               @update:remember="approval.remember.value = $event"
+              @toggle-app="approval.toggleConsentApp($event)"
+              @add-app="approval.addConsentApp($event)"
+              @edit-apps="approval.editComputerUseApps()"
             />
             <p v-if="approval.error.value" :class="['px-2 py-1.5 break-words text-xs text-red-600 dark:text-red-400']" role="alert">
               {{ approval.error.value }}

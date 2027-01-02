@@ -19,10 +19,12 @@ import type { GroundingSnapshotLike } from '../computer-use/auto-policy'
 import type { TerminalApprovalOptions } from './terminal-approval'
 import type { McpTransport } from './transport'
 
+import nodeProcess, { env, execPath, platform } from 'node:process'
+
 import { randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import { env, execPath, platform } from 'node:process'
+import { dirname, join } from 'node:path'
 
 import { useLogg } from '@guiiai/logg'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
@@ -48,12 +50,42 @@ import { isHttpServerConfig, parseElectronMcpConfigText } from '../../../../shar
 import { onAppBeforeQuit } from '../../../libs/bootkit/lifecycle'
 import { requireMainFrameSender } from '../../../libs/electron/window-context'
 import { validateAttribution } from '../computer-use/attribution'
-import { decideComputerUseAuto, foregroundMatchesComputerCard, groundingMatchesComputerCard } from '../computer-use/auto-policy'
+import { decideComputerUseAuto, foregroundMatchesComputerCard, groundingMatchesComputerCard, isDeniedWindow, isTerminalWindow, sanitizeAllowedApps } from '../computer-use/auto-policy'
 import { consultAuto } from '../computer-use/auto-review'
 import { McpClient } from './client'
 import { bindTerminalApproval } from './terminal-approval'
 import { defaultBundledToolExposure } from './tool-exposure'
 import { createTransport } from './transport'
+
+export function resolveBundledWindowsNativeBin(): string | undefined {
+  if ('COMPUTER_USE_NATIVE_BIN' in env) {
+    const explicit = env.COMPUTER_USE_NATIVE_BIN?.trim()
+    return explicit && existsSync(explicit) ? explicit : undefined
+  }
+  const resourcesPath = (nodeProcess as NodeJS.Process & { resourcesPath?: string }).resourcesPath
+  const directCandidates = [
+    ...(resourcesPath ? [join(resourcesPath, 'computer-use-native', 'computer-use-native.exe')] : []),
+    join(app.getAppPath(), 'computer-use-native', 'computer-use-native.exe'),
+  ]
+  for (const candidate of directCandidates) {
+    if (existsSync(candidate))
+      return candidate
+  }
+  const relCandidates = [
+    join('services', 'computer-use-native', 'target', 'release', 'computer-use-native.exe'),
+    join('tools', 'computer-use-native', 'computer-use-native.exe'),
+  ]
+  // Walking parent directories is a development-layout probe. In a packaged install those ancestors
+  // belong to whoever placed the bundle, so a stray binary there could hijack the executor.
+  for (let dir = import.meta.dirname; !app.isPackaged && dir && dirname(dir) !== dir; dir = dirname(dir)) {
+    for (const rel of relCandidates) {
+      const full = join(dir, rel)
+      if (existsSync(full))
+        return full
+    }
+  }
+  return undefined
+}
 
 /**
  * Picks the Computer Use executor that the current host can actually construct.
@@ -62,13 +94,19 @@ import { createTransport } from './transport'
  * The bundled Terminal carries Computer Use in the same process, and the server
  * refuses to start when the configured executor does not accept the host
  * platform. Hardcoding the Windows executor therefore removed Terminal on every
- * other platform. Unknown hosts fall back to `dry-run`, which reports
- * `performed: false` instead of pretending the input reached the desktop.
+ * other platform. On Windows, `windows-native` is preferred whenever the Rust
+ * daemon binary is present, with a clean fallback to `auv`. Unknown hosts fall
+ * back to `dry-run`, which reports `performed: false` instead of pretending the
+ * input reached the desktop.
  */
-function bundledComputerUseExecutor() {
+export function bundledComputerUseExecutor(nativeBinPath?: string) {
   switch (platform) {
-    case 'win32':
-      return 'auv'
+    case 'win32': {
+      const requested = env.COMPUTER_USE_EXECUTOR?.trim()
+      if (requested === 'windows-native' || requested === 'dry-run' || requested === 'auv')
+        return requested
+      return nativeBinPath ? 'windows-native' : 'auv'
+    }
     case 'darwin':
       return 'macos-local'
     case 'linux':
@@ -118,6 +156,8 @@ export interface McpManager {
   openConfigFile: () => Promise<{ path: string }>
   applyAndRestart: () => Promise<ElectronMcpApplyResult>
   onToolsChanged: (listener: (serverName: string) => void) => () => void
+  /** Ensures the bundled Terminal/Computer Use MCP server is enabled and running, preserving existing config keys. */
+  ensureBundledTerminalEnabled: () => Promise<{ enabled: boolean, started: boolean }>
   /** Returns the current catalog, or a descriptor from only the named server for an exact tool name. */
   listTools: (name?: string) => Promise<ElectronMcpToolDescriptor[]>
   /** Dispatches the exact tool name once. A failed reply does not prove the absence of effects. */
@@ -130,7 +170,9 @@ export interface McpManager {
   /** Reads the bundled Terminal runner directory. Missing service or an unreadable state returns undefined. */
   readBundledTerminalCwd: () => Promise<string | undefined>
   /** Reads the bundled Desktop foreground application for Computer Use Auto. */
-  readBundledForeground: () => Promise<{ appName: string, windowTitle?: string } | undefined>
+  readBundledForeground: () => Promise<{ appName: string, windowTitle?: string, isSelf?: boolean } | undefined>
+  /** Reads currently open non-denied, non-terminal desktop app names for the multi-app Auto whitelist UI. */
+  readBundledOpenApps: () => Promise<string[]>
   /** Reads one grounding target and its snapshot identity for a desktop click target id. */
   readGroundingCandidate: (candidateId: string) => Promise<{ label: string, snapshotId: string } | undefined>
 }
@@ -390,7 +432,8 @@ export function createMcpManager(terminalApproval?: TerminalApprovalOptions): Mc
     if (config.terminalEnabled) {
       if (bundledTerminalServerName in servers)
         throw new Error(`The server name "${bundledTerminalServerName}" is reserved for the bundled Terminal. Rename the external server or disable the bundled Terminal.`)
-      const executor = bundledComputerUseExecutor()
+      const nativeBin = platform === 'win32' ? resolveBundledWindowsNativeBin() : undefined
+      const executor = bundledComputerUseExecutor(nativeBin)
       servers[bundledTerminalServerName] = {
         command: execPath,
         args: [join(app.getAppPath(), 'out', 'bundle', 'main', 'terminal.mjs')],
@@ -402,6 +445,8 @@ export function createMcpManager(terminalApproval?: TerminalApprovalOptions): Mc
           [computerUseControlEnabledEnv]: '1',
           COMPUTER_USE_APPROVAL_MODE: 'actions',
           COMPUTER_USE_EXECUTOR: executor,
+          ...(nativeBin ? { COMPUTER_USE_NATIVE_BIN: nativeBin } : {}),
+          ...(env.COMPUTER_USE_TEXT_ONLY_OBSERVE?.trim() ? { COMPUTER_USE_TEXT_ONLY_OBSERVE: env.COMPUTER_USE_TEXT_ONLY_OBSERVE.trim() } : {}),
           COMPUTER_USE_BROWSER_DOM_BRIDGE_ENABLED: 'false',
           COMPUTER_USE_DEFAULT_CAPTURE_AFTER: 'true',
           COMPUTER_USE_SESSION_ROOT: join(app.getPath('userData'), 'terminal-sessions'),
@@ -648,8 +693,14 @@ export function createMcpManager(terminalApproval?: TerminalApprovalOptions): Mc
             targetLabel = preparedGrounding.candidateLabel
             groundingSnapshotId = preparedGrounding.snapshotId
           }
+          const scrollPinnedToForeground = !isHttpServerConfig(session.config)
+            && session.config.env?.COMPUTER_USE_EXECUTOR === 'windows-native'
+          const foregroundIsSelf = typeof context?.appName === 'string' && isSelfApp(context.appName, context?.ownerPid)
           const decision = decideComputerUseAuto({
             frozenAppName: autoGrant?.frozenAppName ?? '',
+            allowedApps: autoGrant?.allowedApps,
+            scrollPinnedToForeground,
+            foregroundIsSelf,
             actionKind,
             appName: typeof context?.appName === 'string' ? context.appName : undefined,
             windowTitle: typeof context?.windowTitle === 'string' ? context.windowTitle : undefined,
@@ -919,7 +970,22 @@ export function createMcpManager(terminalApproval?: TerminalApprovalOptions): Mc
     }
   }
 
-  async function readBundledForeground(): Promise<{ appName: string, windowTitle?: string } | undefined> {
+  function isSelfApp(appName: string, ownerPid?: unknown): boolean {
+    if (typeof ownerPid === 'number' && ownerPid === nodeProcess.pid)
+      return true
+    return /^airi(?:\.exe)?$/i.test(appName.trim())
+  }
+
+  const SHELL_CHROME_APPS = new Set([
+    'shellexperiencehost.exe',
+    'startmenuexperiencehost.exe',
+    'searchhost.exe',
+    'textinputhost.exe',
+    'systemsettings.exe',
+    'dwm.exe',
+  ])
+
+  async function readBundledForeground(): Promise<{ appName: string, windowTitle?: string, isSelf?: boolean } | undefined> {
     const runState = await readDesktopRunState()
     const context = runState?.foregroundContext
     if (!context || typeof context !== 'object' || Array.isArray(context))
@@ -927,10 +993,64 @@ export function createMcpManager(terminalApproval?: TerminalApprovalOptions): Mc
     const record = context as Record<string, unknown>
     if (record.available !== true || typeof record.appName !== 'string' || !record.appName.trim())
       return undefined
+    const self = isSelfApp(record.appName, record.ownerPid)
     return {
       appName: record.appName,
       windowTitle: typeof record.windowTitle === 'string' ? record.windowTitle : undefined,
+      ...(self ? { isSelf: true } : {}),
     }
+  }
+
+  async function readBundledOpenApps(): Promise<string[]> {
+    const session = sessions.get(bundledTerminalServerName)
+    if (!session)
+      return []
+    let rawWindows: unknown[] | undefined
+    try {
+      const result = await session.client.callTool({ name: 'desktop_observe_windows', arguments: { limit: 24 } }, undefined, {
+        timeout: mcpRequestTimeoutMsec,
+        maxTotalTimeout: mcpRequestTimeoutMsec,
+      })
+      const sc = normalizeCallToolResult(result).structuredContent
+      const backend = sc?.backendResult as Record<string, unknown> | undefined
+      const obs = backend?.observation as Record<string, unknown> | undefined
+      if (Array.isArray(obs?.windows))
+        rawWindows = obs.windows
+    }
+    catch {
+      // Fall back to last grounding snapshot below.
+    }
+    if (!rawWindows) {
+      const runState = await readDesktopRunState()
+      const snapshot = runState?.lastGroundingSnapshot as Record<string, unknown> | undefined
+      if (Array.isArray(snapshot?.windows))
+        rawWindows = snapshot.windows
+    }
+    if (!rawWindows)
+      return []
+    const names: string[] = []
+    for (const item of rawWindows) {
+      if (!item || typeof item !== 'object' || Array.isArray(item))
+        continue
+      const w = item as Record<string, unknown>
+      if (w.isOnScreen === false)
+        continue
+      const appName = typeof w.appName === 'string' ? w.appName.trim() : ''
+      const title = typeof w.title === 'string' ? w.title.trim() : ''
+      if (!appName || isSelfApp(appName, w.ownerPid))
+        continue
+      const lower = appName.toLowerCase()
+      if (SHELL_CHROME_APPS.has(lower))
+        continue
+      if (lower === 'applicationframehost.exe' && !title)
+        continue
+      if (lower === 'explorer.exe' && (!title || title === 'Program Manager'))
+        continue
+      if (isDeniedWindow(appName) || isDeniedWindow(title) || isTerminalWindow(appName) || isTerminalWindow(title))
+        continue
+      names.push(appName)
+    }
+    return sanitizeAllowedApps(undefined, names)
   }
 
   async function readLastGroundingSnapshot(): Promise<GroundingSnapshotLike | undefined> {
@@ -979,6 +1099,23 @@ export function createMcpManager(terminalApproval?: TerminalApprovalOptions): Mc
     return undefined
   }
 
+  const ensureBundledTerminalEnabled = async (): Promise<{ enabled: boolean, started: boolean }> => {
+    const { path } = await ensureConfigFile()
+    const config = await readConfigFile(path)
+    if (config.terminalEnabled === true && sessions.has(bundledTerminalServerName))
+      return { enabled: true, started: false }
+    if (bundledTerminalServerName in config.mcpServers) {
+      log.withFields({ serverName: bundledTerminalServerName }).warn('cannot auto-enable bundled Terminal because server name is reserved by user config')
+      return { enabled: false, started: false }
+    }
+    if (config.terminalEnabled !== true) {
+      const nextConfig = { ...config, terminalEnabled: true }
+      await writeConfigText(JSON.stringify(nextConfig, null, 2))
+    }
+    await applyAndRestart()
+    return { enabled: true, started: sessions.has(bundledTerminalServerName) }
+  }
+
   return {
     ensureConfigFile,
     openConfigFile,
@@ -987,6 +1124,7 @@ export function createMcpManager(terminalApproval?: TerminalApprovalOptions): Mc
       toolsChangedListeners.add(listener)
       return () => toolsChangedListeners.delete(listener)
     },
+    ensureBundledTerminalEnabled,
     listTools,
     callTool,
     stopAll,
@@ -996,6 +1134,7 @@ export function createMcpManager(terminalApproval?: TerminalApprovalOptions): Mc
     testServer,
     readBundledTerminalCwd,
     readBundledForeground,
+    readBundledOpenApps,
     readGroundingCandidate,
   }
 }

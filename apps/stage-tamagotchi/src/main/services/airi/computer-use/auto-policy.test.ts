@@ -13,6 +13,7 @@ import {
   foregroundMatchesComputerCard,
   groundingMatchesComputerCard,
   isAskReadOnlyCommand,
+  readAutoScope,
 } from './auto-policy'
 
 function snapshot(command: string, overrides: Partial<TerminalSnapshot> = {}): TerminalSnapshot {
@@ -53,6 +54,53 @@ describe('command auto cage', () => {
     const command = snapshot('Get-ChildItem', { executorPlatform: 'win32', effectiveCwd: 'C:\\work', executorCwd: 'C:\\work' })
     expect(decideCommandAuto(command, 'C:\\work')).toMatchObject({ outcome: 'allow' })
     expect(decideCommandAuto(snapshot('Get-Location', { executorPlatform: 'win32', effectiveCwd: 'C:\\work', executorCwd: 'C:\\work' }), 'C:\\work')).toMatchObject({ outcome: 'allow' })
+    expect(decideCommandAuto(snapshot('Get-Content README.md', { executorPlatform: 'win32', effectiveCwd: 'C:\\work', executorCwd: 'C:\\work' }), 'C:\\work')).toMatchObject({ outcome: 'allow' })
+    expect(decideCommandAuto(snapshot('Test-Path package.json', { executorPlatform: 'win32', effectiveCwd: 'C:\\work', executorCwd: 'C:\\work' }), 'C:\\work')).toMatchObject({ outcome: 'allow' })
+  })
+
+  it('allows safe workspace-scoped read-only exploration but refuses unsafe search flags and Ask fast path widening', () => {
+    const root = mkdtempSync(join(tmpdir(), 'auto-cage-ro-'))
+    try {
+      const hostPlatform = process.platform === 'win32' ? 'win32' : 'linux'
+      const roSnap = (cmd: string) => snapshot(cmd, { effectiveCwd: root, executorCwd: root, executorPlatform: hostPlatform })
+      expect(decideCommandAuto(roSnap('cat src/index.ts'), root)).toMatchObject({ outcome: 'allow' })
+      expect(decideCommandAuto(roSnap('rg hello src'), root)).toMatchObject({ outcome: 'allow' })
+      expect(decideCommandAuto(roSnap('head -n 20 src/index.ts'), root)).toMatchObject({ outcome: 'allow' })
+      expect(decideCommandAuto(roSnap('rg --pre evil hello src'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('rg --hostname-bin evil hello src'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('grep -f ../secret hello src'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('cat ../outside.txt'), root).outcome).toBe('refuse')
+      expect(isAskReadOnlyCommand(roSnap('cat src/index.ts'))).toBe(false)
+      expect(isAskReadOnlyCommand(roSnap('rg hello src'))).toBe(false)
+      expect(isAskReadOnlyCommand(roSnap('Get-Content README.md'))).toBe(false)
+    }
+    finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses symlink-following search flags and findstr disk-list options', () => {
+    const root = mkdtempSync(join(tmpdir(), 'auto-cage-ro-follow-'))
+    try {
+      const roSnap = (cmd: string) => snapshot(cmd, { effectiveCwd: root, executorCwd: root, executorPlatform: process.platform === 'win32' ? 'win32' : 'linux' })
+      expect(decideCommandAuto(roSnap('rg -L secret src'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('rg --follow secret src'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('rg -jL secret src'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('grep -R secret src'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('grep --dereference-recursive secret src'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('findstr /G:C:\\outside\\patterns.txt hello'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('findstr /f:files.txt hello'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('findstr /d:C:\\outside hello'), root).outcome).toBe('refuse')
+      // findstr also accepts dash aliases for the same options.
+      expect(decideCommandAuto(roSnap('findstr -g:C:\\outside\\patterns.txt hello'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('findstr -F:lists.txt hello'), root).outcome).toBe('refuse')
+      // Lowercase grep -r (no dereference) and plain findstr stay allowed.
+      expect(decideCommandAuto(roSnap('grep -r secret src'), root)).toMatchObject({ outcome: 'allow' })
+      expect(decideCommandAuto(roSnap('findstr -i hello notes.txt'), root)).toMatchObject({ outcome: 'allow' })
+    }
+    finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   it('reviews a write that stays inside the workspace', () => {
@@ -199,9 +247,9 @@ describe('ask read-only fast path', () => {
 })
 
 describe('computer use auto cage', () => {
-  it('allows wait and refuses scroll inside the frozen application', () => {
+  it('allows wait and refuses unpinned scroll inside the frozen application', () => {
     expect(decideComputerUseAuto({ frozenAppName: frozenApp, actionKind: 'wait', contextAvailable: true, appName: 'Notes', windowTitle: 'Notes' })).toMatchObject({ outcome: 'allow' })
-    expect(decideComputerUseAuto({ frozenAppName: frozenApp, actionKind: 'scroll', contextAvailable: false }).outcome).toBe('refuse')
+    expect(decideComputerUseAuto({ frozenAppName: frozenApp, actionKind: 'scroll', contextAvailable: false })).toMatchObject({ outcome: 'refuse' })
     expect(decideComputerUseAuto({ frozenAppName: frozenApp, actionKind: 'scroll', contextAvailable: true, appName: 'Terminal' }).outcome).toBe('refuse')
     expect(decideComputerUseAuto({ frozenAppName: frozenApp, actionKind: 'scroll', contextAvailable: true, appName: 'Notes', windowTitle: 'Notes', action: { input: { deltaY: 40 } } })).toMatchObject({ outcome: 'refuse' })
     expect(decideComputerUseAuto({
@@ -210,8 +258,171 @@ describe('computer use auto cage', () => {
       contextAvailable: true,
       appName: 'Notes',
       windowTitle: 'Notes',
+      scrollPinnedToForeground: true,
       action: { input: { x: 1, y: 2, deltaY: 40 } },
     }).outcome).toBe('refuse')
+  })
+
+  it('allows pinned scroll, safe navigation keys, and in-scope focus switching under task-level Auto', () => {
+    // Pinned scroll without coordinates inside authorized app
+    expect(decideComputerUseAuto({
+      frozenAppName: frozenApp,
+      allowedApps: ['Notes', 'Google Chrome'],
+      scrollPinnedToForeground: true,
+      actionKind: 'scroll',
+      contextAvailable: true,
+      appName: 'Google Chrome',
+      windowTitle: 'Docs',
+      action: { input: { deltaY: -120 } },
+    })).toMatchObject({ outcome: 'allow' })
+
+    // Pinned scroll still refused in unauthorized or terminal apps
+    expect(decideComputerUseAuto({
+      frozenAppName: frozenApp,
+      allowedApps: ['Notes', 'Google Chrome'],
+      scrollPinnedToForeground: true,
+      actionKind: 'scroll',
+      contextAvailable: true,
+      appName: 'Slack',
+      windowTitle: 'General',
+      action: { input: { deltaY: -120 } },
+    }).outcome).toBe('refuse')
+    expect(decideComputerUseAuto({
+      frozenAppName: frozenApp,
+      allowedApps: ['Notes', 'Windows Terminal'],
+      scrollPinnedToForeground: true,
+      actionKind: 'scroll',
+      contextAvailable: true,
+      appName: 'Windows Terminal',
+      windowTitle: 'PowerShell',
+      action: { input: { deltaY: -120 } },
+    }).outcome).toBe('refuse')
+
+    // Safe read-only navigation & tab switching shortcuts allowed without review
+    for (const keys of [
+      ['Ctrl', 'Tab'],
+      ['Control', 'Shift', 'Tab'],
+      ['Ctrl', 'PageDown'],
+      ['Ctrl', 'PageUp'],
+      ['PageDown'],
+      ['PageUp'],
+      ['Home'],
+      ['End'],
+      ['ArrowDown'],
+      ['Escape'],
+    ]) {
+      expect(decideComputerUseAuto({
+        frozenAppName: frozenApp,
+        actionKind: 'press_keys',
+        contextAvailable: true,
+        appName: 'Notes',
+        windowTitle: 'Notes',
+        action: { input: { keys } },
+      })).toMatchObject({ outcome: 'allow' })
+    }
+
+    // Mutating or ambiguous shortcuts remain gated by review
+    for (const keys of [
+      ['Ctrl', 'S'],
+      ['Ctrl', 'W'],
+      ['Enter'],
+      ['Delete'],
+      ['Ctrl', 'V'],
+      ['Tab'],
+    ]) {
+      expect(decideComputerUseAuto({
+        frozenAppName: frozenApp,
+        actionKind: 'press_keys',
+        contextAvailable: true,
+        appName: 'Notes',
+        windowTitle: 'Notes',
+        action: { input: { keys } },
+      })).toMatchObject({ outcome: 'review' })
+    }
+
+    // Switching focus inside authorized multi-app scope is allowed directly
+    expect(decideComputerUseAuto({
+      frozenAppName: frozenApp,
+      allowedApps: ['Notes', 'Google Chrome'],
+      actionKind: 'focus_app',
+      contextAvailable: true,
+      appName: 'Notes',
+      windowTitle: 'Notes',
+      action: { input: { app: 'Google Chrome' } },
+    })).toMatchObject({ outcome: 'allow' })
+
+    // Switching focus from AIRI itself to an authorized task app is allowed; other actions on self stay refused
+    expect(decideComputerUseAuto({
+      frozenAppName: 'AiriDemoNotes.exe',
+      allowedApps: ['AiriDemoNotes.exe', 'AiriDemoDocs.exe'],
+      foregroundIsSelf: true,
+      actionKind: 'focus_app',
+      contextAvailable: true,
+      appName: 'electron.exe',
+      windowTitle: 'AIRI',
+      action: { input: { app: 'AiriDemoDocs.exe' } },
+    })).toMatchObject({ outcome: 'allow' })
+    expect(decideComputerUseAuto({
+      frozenAppName: 'AiriDemoNotes.exe',
+      allowedApps: ['AiriDemoNotes.exe', 'AiriDemoDocs.exe'],
+      foregroundIsSelf: true,
+      actionKind: 'focus_app',
+      contextAvailable: true,
+      appName: 'electron.exe',
+      windowTitle: 'AIRI',
+      action: { input: { app: 'Slack.exe' } },
+    }).outcome).toBe('refuse')
+    expect(decideComputerUseAuto({
+      frozenAppName: 'AiriDemoNotes.exe',
+      allowedApps: ['AiriDemoNotes.exe', 'AiriDemoDocs.exe'],
+      foregroundIsSelf: true,
+      actionKind: 'focus_app',
+      contextAvailable: true,
+      appName: 'electron.exe',
+      windowTitle: 'AIRI',
+      action: { input: { app: '1Password.exe' } },
+    }).outcome).toBe('refuse')
+    for (const action of [
+      { kind: 'scroll', input: { deltaY: -120 } },
+      { kind: 'press_keys', input: { keys: ['PageDown'] } },
+      { kind: 'type_text', input: { text: 'hello' } },
+    ]) {
+      expect(decideComputerUseAuto({
+        frozenAppName: 'AiriDemoNotes.exe',
+        allowedApps: ['AiriDemoNotes.exe', 'AiriDemoDocs.exe'],
+        foregroundIsSelf: true,
+        scrollPinnedToForeground: true,
+        actionKind: action.kind,
+        contextAvailable: true,
+        appName: 'electron.exe',
+        windowTitle: 'AIRI',
+        action,
+      }).outcome).toBe('refuse')
+    }
+    expect(decideComputerUseAuto({
+      frozenAppName: 'AiriDemoNotes.exe',
+      allowedApps: ['AiriDemoNotes.exe', 'AiriDemoDocs.exe'],
+      foregroundIsSelf: false,
+      actionKind: 'focus_app',
+      contextAvailable: true,
+      appName: 'Slack.exe',
+      windowTitle: 'General',
+      action: { input: { app: 'AiriDemoDocs.exe' } },
+    }).outcome).toBe('refuse')
+  })
+
+  it('refuses Chinese-labelled sensitive windows the same as English ones', () => {
+    // The literals under test are the unicode escapes that WINDOW_DENY carries, so the source file
+    // keeps bare CJK inside the i18n locale files only.
+    for (const label of ['\u5BC6\u7801\u7BA1\u7406\u5668', '\u53E3\u4EE4', '\u94B1\u5305', '\u526A\u8D34\u677F', '\u5BC6\u94A5']) {
+      expect(decideComputerUseAuto({
+        frozenAppName: frozenApp,
+        actionKind: 'wait',
+        contextAvailable: true,
+        appName: 'Notes',
+        windowTitle: label,
+      }).outcome).toBe('refuse')
+    }
   })
 
   it('refuses coordinate clicks without a target name', () => {
@@ -326,7 +537,7 @@ describe('computer use auto cage', () => {
     })).toMatchObject({ outcome: 'refuse', reason: 'Computer Use Auto refuses submitted text.' })
   })
 
-  it('reviews opening the frozen application and refuses a different one', () => {
+  it('reviews opening the frozen application, allows focusing authorized apps, and refuses a different one', () => {
     expect(decideComputerUseAuto({
       frozenAppName: frozenApp,
       actionKind: 'open_app',
@@ -342,7 +553,7 @@ describe('computer use auto cage', () => {
       appName: 'notes',
       windowTitle: 'Notes',
       action: { input: { app: 'Notes' } },
-    })).toMatchObject({ outcome: 'review' })
+    })).toMatchObject({ outcome: 'allow' })
     expect(decideComputerUseAuto({
       frozenAppName: frozenApp,
       actionKind: 'open_app',
@@ -460,5 +671,34 @@ describe('computer use review card payload', () => {
       outcome: 'refuse',
       reason: 'The action card is too long to review.',
     })
+  })
+})
+
+describe('task-level Auto whitelist authority', () => {
+  it('never re-adds the foreground app that the owner explicitly unchecked', async () => {
+    const scope = await readAutoScope('computer_use', 'auto', {
+      readForegroundApp: async () => ({ appName: 'Code.exe', windowTitle: 'Code' }),
+      readOpenApps: async () => ['Code.exe', 'Google Chrome'],
+      extraAllowedApps: ['Google Chrome'],
+    })
+    expect(JSON.stringify(scope)).not.toContain('Code.exe')
+    expect(scope).toEqual({ frozenAppName: 'Google Chrome' })
+  })
+
+  it('keeps the explicit multi-app whitelist verbatim without merging the foreground app', async () => {
+    const scope = await readAutoScope('computer_use', 'auto', {
+      readForegroundApp: async () => ({ appName: 'Code.exe', windowTitle: 'Code' }),
+      readOpenApps: async () => [],
+      extraAllowedApps: ['Google Chrome', 'Notes.exe'],
+    })
+    expect(scope).toEqual({ frozenAppName: 'Google Chrome', allowedApps: ['Google Chrome', 'Notes.exe'] })
+  })
+
+  it('falls back to the foreground app when the owner passed no explicit whitelist', async () => {
+    const scope = await readAutoScope('computer_use', 'auto', {
+      readForegroundApp: async () => ({ appName: 'Notes', windowTitle: 'Notes' }),
+      readOpenApps: async () => ['Google Chrome'],
+    })
+    expect(scope).toEqual({ frozenAppName: 'Notes' })
   })
 })
