@@ -117,7 +117,11 @@ export function evaluateActionPolicy(params: {
       allowed = false
     }
     const resolvedApp = resolveConfiguredOpenableApp(params.action.input.app, params.config.openableApps)
-    if (!resolvedApp) {
+    // Dynamic focus is allowed for windows-native because the Rust daemon can focus any installed
+    // app. This exemption only skips the OPENABLE_APPS allowlist; the denyApps check below still
+    // applies, and the action itself stays gated by host approval and the Auto whitelist upstream.
+    const allowDynamicFocus = params.action.kind === 'focus_app' && params.config.executor === 'windows-native'
+    if (!resolvedApp && !allowDynamicFocus) {
       reasons.push(`app is not in COMPUTER_USE_OPENABLE_APPS: ${params.action.input.app}`)
       allowed = false
     }
