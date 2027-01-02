@@ -255,13 +255,14 @@ pub fn press_keys_atomic(
     expected: Option<&ExpectedForeground>,
 ) -> Result<(ForegroundInfo, f64), InputError> {
     let t0 = Instant::now();
-    let obs = verify_foreground(expected)?;
+    // Validate key names and build the full SendInput sequence before checking foreground focus
+    // so the TOCTOU check sits directly ahead of SendInput.
     let mut vks = Vec::with_capacity(keys.len());
     for k in keys {
         let vk = key_name_to_vk(k).ok_or_else(|| InputError {
             code: "unsupported_key",
             message: format!("Unsupported key name: {k}"),
-            observed: obs.clone(),
+            observed: get_foreground_raw(),
         })?;
         vks.push(vk);
     }
@@ -272,6 +273,7 @@ pub fn press_keys_atomic(
     for &vk in vks.iter().rev() {
         seq.push(vk_event(vk, true));
     }
+    let obs = verify_foreground(expected)?;
     if !seq.is_empty() {
         if let Err(msg) = send_inputs(&seq) {
             return Err(InputError {

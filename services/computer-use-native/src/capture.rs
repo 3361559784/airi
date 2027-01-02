@@ -261,14 +261,20 @@ pub fn resolve_png_output_path(raw: &str, allowed_dir: Option<&Path>) -> Result<
         // `Path::new("shot.png").parent()` is `Some("")`, not `None`; an empty parent means the caller
         // passed a bare file name with no directory at all.
         Some(parent) if !parent.as_os_str().is_empty() => {
-            // The nearest existing ancestor of the parent is the containment base. Absolute Windows
-            // paths always reach their drive root; a relative path with no existing ancestor falls
-            // back to the implicit base (the working directory, or the allowed directory when set).
-            let base = parent
-                .ancestors()
-                .find(|candidate| candidate.is_dir())
-                .unwrap_or(Path::new(""));
-            (parent, base)
+            if allowed_dir.is_some() && path.is_relative() {
+                // Relative paths resolve against `--allowed-output-dir`, never against the process
+                // working directory (even when a directory of the same name happens to exist in cwd).
+                (parent, Path::new(""))
+            } else {
+                // The nearest existing ancestor of the parent is the containment base. Absolute
+                // Windows paths always reach their drive root; a relative path with no existing
+                // ancestor falls back to the implicit base.
+                let base = parent
+                    .ancestors()
+                    .find(|candidate| candidate.is_dir())
+                    .unwrap_or(Path::new(""));
+                (parent, base)
+            }
         }
         _ => (Path::new(""), Path::new("")),
     };
@@ -1250,6 +1256,21 @@ mod png_output_path_tests {
         // A drive letter that does not exist on the test host fails the same way; the exact letter
         // does not matter because the ancestor lookup finds nothing before the prefix check.
         assert!(resolve_png_output_path("q:\\missing\\shot.png", Some(&base)).is_err());
+    }
+
+    #[test]
+    fn resolves_relative_subpaths_against_allowed_dir_even_when_matching_cwd_dir_exists() {
+        let base = std::env::temp_dir().join("airi-cun-relative-cwd-collision");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // `src` exists inside the crate working directory (`services/computer-use-native/src`),
+        // outside `base`. A relative `src/shot.png` must still resolve inside `base`.
+        assert!(Path::new("src").is_dir());
+        let resolved = resolve_png_output_path("src/shot.png", Some(&base)).unwrap();
+        let canon_base = base.canonicalize().unwrap();
+        assert!(resolved.starts_with(&canon_base));
+        assert!(resolved.ends_with(Path::new("src").join("shot.png")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
