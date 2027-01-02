@@ -104,7 +104,9 @@ pub fn foreground_matches(observed: &ForegroundInfo, expected: &ExpectedForegrou
             let hay = observed.app_name.trim().to_ascii_lowercase();
             let hay_stem = hay.strip_suffix(".exe").unwrap_or(&hay);
             let needle_stem = needle.strip_suffix(".exe").unwrap_or(&needle);
-            if hay != needle && hay_stem != needle_stem && !hay.contains(needle_stem) {
+            // Exact or .exe-stem equality only. A substring hit would let "barcode.exe" or
+            // "decoder.exe" satisfy "code", so anything else is a TOCTOU mismatch.
+            if hay != needle && hay_stem != needle_stem {
                 return false;
             }
         }
@@ -136,32 +138,93 @@ mod tests {
             pid: 1234,
             app_name: "notepad.exe".into(),
             window_title: "Untitled - Notepad".into(),
-            bounds: Bounds { x: 0, y: 0, width: 800, height: 600 },
+            bounds: Bounds {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
         };
         assert!(foreground_matches(&obs, &ExpectedForeground::default()));
         assert!(foreground_matches(
             &obs,
-            &ExpectedForeground { app_name: Some("Notepad".into()), ..Default::default() }
+            &ExpectedForeground {
+                app_name: Some("Notepad".into()),
+                ..Default::default()
+            }
         ));
         assert!(foreground_matches(
             &obs,
-            &ExpectedForeground { pid: Some(1234), window_title: Some("untitled".into()), ..Default::default() }
+            &ExpectedForeground {
+                pid: Some(1234),
+                window_title: Some("untitled".into()),
+                ..Default::default()
+            }
         ));
         assert!(!foreground_matches(
             &obs,
-            &ExpectedForeground { app_name: Some("nonexistent-app-xyz.exe".into()), ..Default::default() }
+            &ExpectedForeground {
+                app_name: Some("nonexistent-app-xyz.exe".into()),
+                ..Default::default()
+            }
         ));
         assert!(!foreground_matches(
             &obs,
-            &ExpectedForeground { pid: Some(9999), ..Default::default() }
+            &ExpectedForeground {
+                pid: Some(9999),
+                ..Default::default()
+            }
         ));
         assert!(!foreground_matches(
             &obs,
-            &ExpectedForeground { hwnd: Some(99), ..Default::default() }
+            &ExpectedForeground {
+                hwnd: Some(99),
+                ..Default::default()
+            }
         ));
         assert!(!foreground_matches(
             &obs,
-            &ExpectedForeground { window_title: Some("Chrome".into()), ..Default::default() }
+            &ExpectedForeground {
+                window_title: Some("Chrome".into()),
+                ..Default::default()
+            }
         ));
+    }
+}
+
+#[cfg(test)]
+mod foreground_match_tests {
+    use super::*;
+
+    fn observed(app_name: &str) -> ForegroundInfo {
+        ForegroundInfo {
+            hwnd: 1,
+            pid: 2,
+            app_name: app_name.into(),
+            window_title: String::new(),
+            bounds: Bounds::default(),
+        }
+    }
+
+    #[test]
+    fn exact_and_stem_matches_pass_but_substring_lookalikes_fail() {
+        let expected = ExpectedForeground {
+            app_name: Some("code".into()),
+            ..Default::default()
+        };
+        assert!(foreground_matches(&observed("Code.exe"), &expected));
+        assert!(foreground_matches(&observed("code"), &expected));
+        assert!(!foreground_matches(&observed("barcode.exe"), &expected));
+        assert!(!foreground_matches(&observed("decoder.exe"), &expected));
+    }
+
+    #[test]
+    fn stem_prefix_lookalikes_fail_for_longer_names() {
+        let expected = ExpectedForeground {
+            app_name: Some("notes.exe".into()),
+            ..Default::default()
+        };
+        assert!(foreground_matches(&observed("Notes.EXE"), &expected));
+        assert!(!foreground_matches(&observed("Notepad.exe"), &expected));
     }
 }

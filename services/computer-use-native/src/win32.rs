@@ -4,8 +4,10 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
@@ -108,7 +110,9 @@ pub fn get_process_name(pid: u32) -> String {
         if !ok || size == 0 {
             return "unknown".into();
         }
-        let full = OsString::from_wide(&buf[..size as usize]).to_string_lossy().into_owned();
+        let full = OsString::from_wide(&buf[..size as usize])
+            .to_string_lossy()
+            .into_owned();
         Path::new(&full)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -192,8 +196,17 @@ pub fn get_display_info() -> DisplayInfoPayload {
             let list = &mut *(lparam.0 as *mut Vec<MonitorRecord>);
             let mut info = MONITORINFOEXW::default();
             info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-            if GetMonitorInfoW(hmon, (&mut info as *mut MONITORINFOEXW).cast::<MONITORINFO>()).as_bool() {
-                let end = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+            if GetMonitorInfoW(
+                hmon,
+                (&mut info as *mut MONITORINFOEXW).cast::<MONITORINFO>(),
+            )
+            .as_bool()
+            {
+                let end = info
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szDevice.len());
                 let name = String::from_utf16_lossy(&info.szDevice[..end]);
                 let is_primary = (info.monitorInfo.dwFlags & 1) != 0;
                 list.push(MonitorRecord {
@@ -228,8 +241,10 @@ pub fn enumerate_windows(limit: usize, app_filter: Option<&str>) -> Vec<WindowRe
     }
     let mut ctx = Ctx {
         out: Vec::new(),
-        limit: limit.max(1).min(200),
-        filter: app_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
+        limit: limit.clamp(1, 200),
+        filter: app_filter
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty()),
     };
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut Ctx);
@@ -278,7 +293,9 @@ pub fn enumerate_windows(limit: usize, app_filter: Option<&str>) -> Vec<WindowRe
 
 pub fn focus_window(app: &str, window_title: Option<&str>) -> Option<ForegroundInfo> {
     let candidates = enumerate_windows(64, Some(app));
-    let title_needle = window_title.map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty());
+    let title_needle = window_title
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty());
     let target = candidates.into_iter().find(|w| {
         if let Some(ref needle) = title_needle {
             w.title.to_lowercase().contains(needle)

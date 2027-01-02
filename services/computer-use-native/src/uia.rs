@@ -9,9 +9,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
     UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
     UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_SliderControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TextControlTypeId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_WindowControlTypeId,
+    UIA_SliderControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    UIA_ToolBarControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId,
+    UIA_WindowControlTypeId,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -124,7 +124,12 @@ fn walk_element(
             let w = r.right - r.left;
             let h = r.bottom - r.top;
             if w > 0 && h > 0 {
-                Some(Bounds { x: r.left, y: r.top, width: w, height: h })
+                Some(Bounds {
+                    x: r.left,
+                    y: r.top,
+                    width: w,
+                    height: h,
+                })
             } else {
                 None
             }
@@ -139,9 +144,15 @@ fn walk_element(
                     *truncated = true;
                     break;
                 }
-                if let Some(node) =
-                    walk_element(walker, &child, depth + 1, max_depth, max_nodes, counter, truncated)
-                {
+                if let Some(node) = walk_element(
+                    walker,
+                    &child,
+                    depth + 1,
+                    max_depth,
+                    max_nodes,
+                    counter,
+                    truncated,
+                ) {
                     children.push(node);
                 }
                 match unsafe { walker.GetNextSiblingElement(&child) } {
@@ -200,8 +211,16 @@ pub fn capture_uia_tree(
 
     let mut counter = 0usize;
     let mut truncated = false;
-    let root = walk_element(&walker, &root_elem, 0, max_depth, max_nodes, &mut counter, &mut truncated)
-        .ok_or_else(|| "UIA walk produced empty root".to_string())?;
+    let root = walk_element(
+        &walker,
+        &root_elem,
+        0,
+        max_depth,
+        max_nodes,
+        &mut counter,
+        &mut truncated,
+    )
+    .ok_or_else(|| "UIA walk produced empty root".to_string())?;
 
     Ok(UiaSnapshot {
         pid,
@@ -221,11 +240,26 @@ mod tests {
 
     #[test]
     fn maps_uia_control_types_to_ax_roles() {
-        assert_eq!(map_control_type_to_ax_role(UIA_ButtonControlTypeId.0), "AXButton");
-        assert_eq!(map_control_type_to_ax_role(UIA_EditControlTypeId.0), "AXTextField");
-        assert_eq!(map_control_type_to_ax_role(UIA_TabItemControlTypeId.0), "AXTab");
-        assert_eq!(map_control_type_to_ax_role(UIA_HyperlinkControlTypeId.0), "AXLink");
-        assert_eq!(map_control_type_to_ax_role(UIA_WindowControlTypeId.0), "AXWindow");
+        assert_eq!(
+            map_control_type_to_ax_role(UIA_ButtonControlTypeId.0),
+            "AXButton"
+        );
+        assert_eq!(
+            map_control_type_to_ax_role(UIA_EditControlTypeId.0),
+            "AXTextField"
+        );
+        assert_eq!(
+            map_control_type_to_ax_role(UIA_TabItemControlTypeId.0),
+            "AXTab"
+        );
+        assert_eq!(
+            map_control_type_to_ax_role(UIA_HyperlinkControlTypeId.0),
+            "AXLink"
+        );
+        assert_eq!(
+            map_control_type_to_ax_role(UIA_WindowControlTypeId.0),
+            "AXWindow"
+        );
         assert_eq!(map_control_type_to_ax_role(99999), "AXGroup");
     }
 }

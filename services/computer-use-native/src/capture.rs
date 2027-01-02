@@ -3,7 +3,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
@@ -15,8 +15,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
-    DXGI_ERROR_MORE_DATA, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    DXGI_OUTDUPL_MOVE_RECT,
+    DXGI_ERROR_MORE_DATA, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -88,7 +87,9 @@ fn intersect_bounds(a: &Bounds, b: &Bounds) -> Option<Bounds> {
     let x0 = a.x.max(b.x);
     let y0 = a.y.max(b.y);
     let x1 = a.x.saturating_add(a.width).min(b.x.saturating_add(b.width));
-    let y1 = a.y.saturating_add(a.height).min(b.y.saturating_add(b.height));
+    let y1 =
+        a.y.saturating_add(a.height)
+            .min(b.y.saturating_add(b.height));
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
@@ -217,15 +218,167 @@ pub fn compute_tile_dirty_rects(
     dirty
 }
 
-fn write_png(out_path: Option<&str>, bgra: &[u8], width: i32, height: i32) -> Result<Option<String>, String> {
+/// Validates a caller-supplied PNG output path before any file system write happens.
+///
+/// Rejects empty paths, `..` traversal, `:` (Windows alternate data streams), and anything without a
+/// `.png` extension. When `allowed_dir` is configured, a relative path resolves against that directory,
+/// and the target must land inside it: the containment check runs against the nearest **already
+/// existing** ancestor before any directory is created, so a rejected request never leaves new
+/// directories on disk. An existing target file that is a symbolic link is refused, so `File::create`
+/// cannot follow a link outside the allowed directory.
+pub fn resolve_png_output_path(raw: &str, allowed_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("screenshot outPath must not be empty".into());
+    }
+    let path = Path::new(trimmed);
+    if path
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Err("screenshot outPath must not contain '..' components".into());
+    }
+    let is_png = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
+    if !is_png {
+        return Err("screenshot outPath must end with a .png extension".into());
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "screenshot outPath has no usable file name".to_string())?
+        .to_owned();
+    if file_name.contains(':') {
+        return Err(
+            "screenshot outPath file name must not contain ':' (alternate data stream)".into(),
+        );
+    }
+    // Directory components that do not exist yet. They are created only after containment passed, and
+    // only below the allowed directory when one is configured.
+    let (parent, base): (&Path, &Path) = match path.parent() {
+        // `Path::new("shot.png").parent()` is `Some("")`, not `None`; an empty parent means the caller
+        // passed a bare file name with no directory at all.
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            // The nearest existing ancestor of the parent is the containment base. Absolute Windows
+            // paths always reach their drive root; a relative path with no existing ancestor falls
+            // back to the implicit base (the working directory, or the allowed directory when set).
+            let base = parent
+                .ancestors()
+                .find(|candidate| candidate.is_dir())
+                .unwrap_or(Path::new(""));
+            (parent, base)
+        }
+        _ => (Path::new(""), Path::new("")),
+    };
+    // Only plain directory names may be created below the containment base. A `Prefix` (UNC host or
+    // drive letter, e.g. `\\nonexistent\share` or `Q:\`) or a `RootDir` component that survived into
+    // `remaining` would make `PathBuf::join` replace the resolved base entirely and escape the
+    // allowed directory, so anything but `Normal` is rejected outright.
+    let collect_plain_dirs = |dir: &Path| -> Result<Vec<std::ffi::OsString>, String> {
+        let mut parts = Vec::new();
+        for component in dir.components() {
+            match component {
+                Component::Normal(name) => parts.push(name.to_owned()),
+                Component::ParentDir => {
+                    return Err("screenshot outPath must not contain '..' components".into())
+                }
+                Component::Prefix(_) | Component::RootDir | Component::CurDir => return Err(
+                    "screenshot outPath directory must be plain names below the allowed directory"
+                        .into(),
+                ),
+            }
+        }
+        Ok(parts)
+    };
+    let remaining: Vec<std::ffi::OsString> = if base.as_os_str().is_empty() {
+        collect_plain_dirs(parent)?
+    } else {
+        collect_plain_dirs(
+            parent
+                .strip_prefix(base)
+                .map_err(|_| "screenshot outPath is not comparable to its ancestor".to_string())?,
+        )?
+    };
+    if remaining
+        .iter()
+        .any(|part| part.to_string_lossy().contains(':'))
+    {
+        return Err("screenshot outPath directory name must not contain ':'".into());
+    }
+    match allowed_dir {
+        Some(dir) => {
+            let canon_dir = dir
+                .canonicalize()
+                .map_err(|err| format!("--allowed-output-dir is not usable: {err}"))?;
+            let canon_base = if base.as_os_str().is_empty() {
+                canon_dir.clone()
+            } else {
+                let canon = base
+                    .canonicalize()
+                    .map_err(|err| format!("resolve output dir failed: {err}"))?;
+                if !canon.starts_with(&canon_dir) {
+                    return Err("screenshot outPath escapes --allowed-output-dir".into());
+                }
+                canon
+            };
+            // Containment is now proven for everything that already exists on disk; only plain-name
+            // directories inside the allowed tree may still be created from here on.
+            let mut target = canon_base;
+            for part in remaining {
+                target = target.join(part);
+                std::fs::create_dir_all(&target)
+                    .map_err(|err| format!("create output dir failed: {err}"))?;
+                let canon = target
+                    .canonicalize()
+                    .map_err(|err| format!("resolve output dir failed: {err}"))?;
+                if !canon.starts_with(&canon_dir) {
+                    return Err("screenshot outPath escapes --allowed-output-dir".into());
+                }
+                target = canon;
+            }
+            let target = target.join(&file_name);
+            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                if meta.is_symlink() {
+                    return Err("screenshot outPath target is a symbolic link".into());
+                }
+            }
+            Ok(target)
+        }
+        None => {
+            let mut target = base.to_path_buf();
+            for part in remaining {
+                target = target.join(part);
+                std::fs::create_dir_all(&target)
+                    .map_err(|err| format!("create output dir failed: {err}"))?;
+            }
+            let target = target.join(&file_name);
+            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                if meta.is_symlink() {
+                    return Err("screenshot outPath target is a symbolic link".into());
+                }
+            }
+            Ok(target)
+        }
+    }
+}
+
+fn write_png(
+    out_path: Option<&str>,
+    bgra: &[u8],
+    width: i32,
+    height: i32,
+    allowed_dir: Option<&Path>,
+) -> Result<Option<String>, String> {
     let Some(target) = out_path.filter(|p| !p.trim().is_empty()) else {
         return Ok(None);
     };
-    let path = Path::new(target);
+    let path = resolve_png_output_path(target, allowed_dir)?;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let file = File::create(path).map_err(|e| format!("create png failed: {e}"))?;
+    let file = File::create(&path).map_err(|e| format!("create png failed: {e}"))?;
     let writer = BufWriter::new(file);
     let mut encoder = png::Encoder::new(writer, width as u32, height as u32);
     encoder.set_color(png::ColorType::Rgb);
@@ -235,8 +388,18 @@ fn write_png(out_path: Option<&str>, bgra: &[u8], width: i32, height: i32) -> Re
         .write_header()
         .map_err(|e| format!("png header: {e}"))?;
 
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "screen dimensions overflow the frame buffer".to_string())?;
+    if bgra.len() != expected {
+        return Err(format!(
+            "frame buffer size mismatch: got {} bytes, expected {expected}",
+            bgra.len()
+        ));
+    }
     let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0 {
         rgb.push(px[2]);
         rgb.push(px[1]);
         rgb.push(px[0]);
@@ -244,7 +407,7 @@ fn write_png(out_path: Option<&str>, bgra: &[u8], width: i32, height: i32) -> Re
     png_writer
         .write_image_data(&rgb)
         .map_err(|e| format!("png encode: {e}"))?;
-    Ok(Some(target.to_string()))
+    Ok(Some(path.to_string_lossy().into_owned()))
 }
 
 struct FrameReleaseGuard {
@@ -291,8 +454,10 @@ impl DxgiDuplicator {
             )
             .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
 
-            let device = device.ok_or_else(|| "D3D11CreateDevice returned null device".to_string())?;
-            let context = context.ok_or_else(|| "D3D11CreateDevice returned null context".to_string())?;
+            let device =
+                device.ok_or_else(|| "D3D11CreateDevice returned null device".to_string())?;
+            let context =
+                context.ok_or_else(|| "D3D11CreateDevice returned null context".to_string())?;
 
             let dxgi_device: IDXGIDevice = device
                 .cast()
@@ -314,7 +479,9 @@ impl DxgiDuplicator {
             let width = desc.ModeDesc.Width as i32;
             let height = desc.ModeDesc.Height as i32;
             if width <= 0 || height <= 0 {
-                return Err(format!("DXGI output returned invalid dimensions: {width}x{height}"));
+                return Err(format!(
+                    "DXGI output returned invalid dimensions: {width}x{height}"
+                ));
             }
 
             Ok(Self {
@@ -337,9 +504,14 @@ impl DxgiDuplicator {
         let mut rects = Vec::new();
         unsafe {
             let mut dirty_bytes_needed = 0u32;
-            let probe_dirty = self.duplication.GetFrameDirtyRects(0, std::ptr::null_mut(), &mut dirty_bytes_needed);
+            let probe_dirty = self.duplication.GetFrameDirtyRects(
+                0,
+                std::ptr::null_mut(),
+                &mut dirty_bytes_needed,
+            );
             let elem_size = std::mem::size_of::<RECT>();
-            if (probe_dirty.is_ok() || probe_dirty.as_ref().err().map(|e| e.code()) == Some(DXGI_ERROR_MORE_DATA))
+            if (probe_dirty.is_ok()
+                || probe_dirty.as_ref().err().map(|e| e.code()) == Some(DXGI_ERROR_MORE_DATA))
                 && dirty_bytes_needed > 0
                 && elem_size > 0
             {
@@ -361,9 +533,12 @@ impl DxgiDuplicator {
             }
 
             let mut move_bytes_needed = 0u32;
-            let probe_move = self.duplication.GetFrameMoveRects(0, std::ptr::null_mut(), &mut move_bytes_needed);
+            let probe_move =
+                self.duplication
+                    .GetFrameMoveRects(0, std::ptr::null_mut(), &mut move_bytes_needed);
             let move_size = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
-            if (probe_move.is_ok() || probe_move.as_ref().err().map(|e| e.code()) == Some(DXGI_ERROR_MORE_DATA))
+            if (probe_move.is_ok()
+                || probe_move.as_ref().err().map(|e| e.code()) == Some(DXGI_ERROR_MORE_DATA))
                 && move_bytes_needed > 0
                 && move_size > 0
             {
@@ -377,7 +552,8 @@ impl DxgiDuplicator {
                 {
                     let n = (actual as usize) / move_size;
                     for m in buf.iter().take(n) {
-                        if let Some(b) = rect_to_bounds(&m.DestinationRect, self.width, self.height) {
+                        if let Some(b) = rect_to_bounds(&m.DestinationRect, self.width, self.height)
+                        {
                             rects.push(b);
                         }
                     }
@@ -433,15 +609,24 @@ impl DxgiDuplicator {
                 .Map(&staging_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(|e| format!("Map staging failed: {e}"))?;
 
-            let row_bytes = (self.width as usize) * 4;
+            let row_bytes = (self.width as usize)
+                .checked_mul(4)
+                .ok_or("texture row size overflows")?;
             let row_pitch = mapped.RowPitch as usize;
-            let mut bgra = vec![0u8; row_bytes * (self.height as usize)];
+            let frame_bytes = row_bytes
+                .checked_mul(self.height as usize)
+                .ok_or("frame buffer size overflows")?;
+            let mut bgra = vec![0u8; frame_bytes];
             if !mapped.pData.is_null() && row_pitch >= row_bytes {
                 let src_base = mapped.pData as *const u8;
                 for y in 0..(self.height as usize) {
                     let src_row = src_base.add(y * row_pitch);
                     let dst_off = y * row_bytes;
-                    std::ptr::copy_nonoverlapping(src_row, bgra.as_mut_ptr().add(dst_off), row_bytes);
+                    std::ptr::copy_nonoverlapping(
+                        src_row,
+                        bgra.as_mut_ptr().add(dst_off),
+                        row_bytes,
+                    );
                 }
             }
             self.context.Unmap(&staging_res, 0);
@@ -456,6 +641,7 @@ impl DxgiDuplicator {
         last_digest: Option<&str>,
         roi_bounds: Option<&Bounds>,
         t0: Instant,
+        allowed_dir: Option<&Path>,
     ) -> Result<DxgiCaptureOutcome, String> {
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
@@ -494,9 +680,9 @@ impl DxgiDuplicator {
                 if let Some(bgra) = self.last_bgra.as_ref() {
                     let roi_eq = self.last_roi.as_ref() == roi_bounds;
                     let digest = if roi_eq {
-                        self.last_digest
-                            .clone()
-                            .unwrap_or_else(|| hash_roi_bgra(bgra, self.width, self.height, roi_bounds))
+                        self.last_digest.clone().unwrap_or_else(|| {
+                            hash_roi_bgra(bgra, self.width, self.height, roi_bounds)
+                        })
                     } else {
                         hash_roi_bgra(bgra, self.width, self.height, roi_bounds)
                     };
@@ -520,7 +706,8 @@ impl DxgiDuplicator {
                             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                         }));
                     }
-                    let saved_path = write_png(out_path, bgra, self.width, self.height)?;
+                    let saved_path =
+                        write_png(out_path, bgra, self.width, self.height, allowed_dir)?;
                     return Ok(DxgiCaptureOutcome::Captured(CaptureResult {
                         backend: "dxgi",
                         unchanged: false,
@@ -571,7 +758,8 @@ impl DxgiDuplicator {
             }
         }
 
-        let resource = resource.ok_or_else(|| "AcquireNextFrame returned null resource".to_string())?;
+        let resource =
+            resource.ok_or_else(|| "AcquireNextFrame returned null resource".to_string())?;
         let bgra = self.copy_resource_to_bgra(&resource)?;
         let digest = hash_roi_bgra(&bgra, self.width, self.height, roi_bounds);
 
@@ -599,7 +787,7 @@ impl DxgiDuplicator {
             }));
         }
 
-        let saved_path = write_png(out_path, &bgra, self.width, self.height)?;
+        let saved_path = write_png(out_path, &bgra, self.width, self.height, allowed_dir)?;
         self.last_bgra = Some(bgra);
 
         Ok(DxgiCaptureOutcome::Captured(CaptureResult {
@@ -627,6 +815,7 @@ pub struct ScreenCapturer {
     dxgi_disabled: bool,
     gdi_last_bgra: Option<Vec<u8>>,
     gdi_last_dims: (i32, i32),
+    allowed_output_dir: Option<PathBuf>,
 }
 
 impl Default for ScreenCapturer {
@@ -642,7 +831,14 @@ impl ScreenCapturer {
             dxgi_disabled: false,
             gdi_last_bgra: None,
             gdi_last_dims: (0, 0),
+            allowed_output_dir: None,
         }
+    }
+
+    /// Restricts `screenshot` writes to one directory. `None` still enforces the `.png` and
+    /// `..` rules, only the containment check needs this setting.
+    pub fn set_allowed_output_dir(&mut self, dir: Option<PathBuf>) {
+        self.allowed_output_dir = dir;
     }
 
     pub fn capture_screen_png(
@@ -653,6 +849,8 @@ impl ScreenCapturer {
         roi_bounds: Option<&Bounds>,
     ) -> Result<CaptureResult, String> {
         let t0 = Instant::now();
+        // Owned so the GDI fallback can still take `&mut self` while the directory lives on.
+        let allowed_dir = self.allowed_output_dir.clone();
 
         if !self.dxgi_disabled {
             if self.dxgi.is_none() {
@@ -665,7 +863,14 @@ impl ScreenCapturer {
             }
 
             if let Some(mut dup) = self.dxgi.take() {
-                match dup.capture(out_path, delta_only, last_digest, roi_bounds, t0) {
+                match dup.capture(
+                    out_path,
+                    delta_only,
+                    last_digest,
+                    roi_bounds,
+                    t0,
+                    allowed_dir.as_deref(),
+                ) {
                     Ok(DxgiCaptureOutcome::Captured(res)) => {
                         self.dxgi = Some(dup);
                         return Ok(res);
@@ -673,9 +878,14 @@ impl ScreenCapturer {
                     Ok(DxgiCaptureOutcome::AccessLost) => {
                         drop(dup);
                         if let Ok(mut fresh) = DxgiDuplicator::new() {
-                            if let Ok(DxgiCaptureOutcome::Captured(res)) =
-                                fresh.capture(out_path, delta_only, last_digest, roi_bounds, t0)
-                            {
+                            if let Ok(DxgiCaptureOutcome::Captured(res)) = fresh.capture(
+                                out_path,
+                                delta_only,
+                                last_digest,
+                                roi_bounds,
+                                t0,
+                                allowed_dir.as_deref(),
+                            ) {
                                 self.dxgi = Some(fresh);
                                 return Ok(res);
                             }
@@ -692,7 +902,14 @@ impl ScreenCapturer {
             }
         }
 
-        self.capture_gdi_bitblt(out_path, delta_only, last_digest, roi_bounds, t0)
+        self.capture_gdi_bitblt(
+            out_path,
+            delta_only,
+            last_digest,
+            roi_bounds,
+            t0,
+            allowed_dir.as_deref(),
+        )
     }
 
     fn capture_gdi_bitblt(
@@ -702,6 +919,7 @@ impl ScreenCapturer {
         last_digest: Option<&str>,
         roi_bounds: Option<&Bounds>,
         t0: Instant,
+        allowed_dir: Option<&Path>,
     ) -> Result<CaptureResult, String> {
         unsafe {
             let width = GetSystemMetrics(SM_CXSCREEN);
@@ -715,7 +933,16 @@ impl ScreenCapturer {
                 return Err("GetDC failed".into());
             }
             let hdc_mem = CreateCompatibleDC(hdc_screen);
+            if hdc_mem.is_invalid() {
+                ReleaseDC(None, hdc_screen);
+                return Err("CreateCompatibleDC failed".into());
+            }
             let hbm = CreateCompatibleBitmap(hdc_screen, width, height);
+            if hbm.is_invalid() {
+                let _ = DeleteDC(hdc_mem);
+                ReleaseDC(None, hdc_screen);
+                return Err("CreateCompatibleBitmap failed".into());
+            }
             let old = SelectObject(hdc_mem, hbm);
 
             let blt_ok = BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, 0, 0, SRCCOPY).is_ok();
@@ -728,7 +955,11 @@ impl ScreenCapturer {
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB.0;
 
-            let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+            let frame_bytes = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or_else(|| "screen dimensions overflow the frame buffer".to_string())?;
+            let mut bgra = vec![0u8; frame_bytes];
             let lines = if blt_ok {
                 GetDIBits(
                     hdc_mem,
@@ -756,10 +987,20 @@ impl ScreenCapturer {
                 if let Some(prev) = self.gdi_last_bgra.as_ref() {
                     compute_tile_dirty_rects(prev, &bgra, width, height, GDI_TILE_SIZE)
                 } else {
-                    vec![Bounds { x: 0, y: 0, width, height }]
+                    vec![Bounds {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    }]
                 }
             } else {
-                vec![Bounds { x: 0, y: 0, width, height }]
+                vec![Bounds {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                }]
             };
             let dirty_rects = filter_dirty_rects_for_roi(&raw_dirty, width, height, roi_bounds);
             let ratio = dirty_area_ratio(&dirty_rects, width, height, roi_bounds);
@@ -783,7 +1024,7 @@ impl ScreenCapturer {
             }
 
             let bgra_ref = self.gdi_last_bgra.as_deref().unwrap_or(&[]);
-            let saved_path = write_png(out_path, bgra_ref, width, height)?;
+            let saved_path = write_png(out_path, bgra_ref, width, height, allowed_dir)?;
 
             Ok(CaptureResult {
                 backend: "gdi-bitblt",
@@ -806,18 +1047,48 @@ mod tests {
 
     #[test]
     fn filter_dirty_rects_ignores_outside_roi_and_clips_overlap() {
-        let roi = Bounds { x: 100, y: 100, width: 200, height: 150 };
+        let roi = Bounds {
+            x: 100,
+            y: 100,
+            width: 200,
+            height: 150,
+        };
         let rects = vec![
-            Bounds { x: 0, y: 0, width: 50, height: 50 },       // completely outside (e.g. taskbar clock)
-            Bounds { x: 80, y: 120, width: 40, height: 30 },    // partially overlapping left edge
-            Bounds { x: 150, y: 150, width: 50, height: 50 },   // completely inside
+            Bounds {
+                x: 0,
+                y: 0,
+                width: 50,
+                height: 50,
+            }, // completely outside (e.g. taskbar clock)
+            Bounds {
+                x: 80,
+                y: 120,
+                width: 40,
+                height: 30,
+            }, // partially overlapping left edge
+            Bounds {
+                x: 150,
+                y: 150,
+                width: 50,
+                height: 50,
+            }, // completely inside
         ];
         let filtered = filter_dirty_rects_for_roi(&rects, 1920, 1080, Some(&roi));
         assert_eq!(
             filtered,
             vec![
-                Bounds { x: 100, y: 120, width: 20, height: 30 },
-                Bounds { x: 150, y: 150, width: 50, height: 50 },
+                Bounds {
+                    x: 100,
+                    y: 120,
+                    width: 20,
+                    height: 30
+                },
+                Bounds {
+                    x: 150,
+                    y: 150,
+                    width: 50,
+                    height: 50
+                },
             ]
         );
         let ratio = dirty_area_ratio(&filtered, 1920, 1080, Some(&roi));
@@ -834,12 +1105,20 @@ mod tests {
         // Mutate pixel (0, 0) outside ROI (4, 4, 8, 8)
         frame2[0] = 255;
         frame2[1] = 0;
-        let roi = Bounds { x: 4, y: 4, width: 8, height: 8 };
+        let roi = Bounds {
+            x: 4,
+            y: 4,
+            width: 8,
+            height: 8,
+        };
         assert_eq!(
             hash_roi_bgra(&frame1, w, h, Some(&roi)),
             hash_roi_bgra(&frame2, w, h, Some(&roi))
         );
-        assert_ne!(hash_roi_bgra(&frame1, w, h, None), hash_roi_bgra(&frame2, w, h, None));
+        assert_ne!(
+            hash_roi_bgra(&frame1, w, h, None),
+            hash_roi_bgra(&frame2, w, h, None)
+        );
         // Mutate pixel inside ROI -> digest changes
         frame1[(5 * w * 4 + 5 * 4) as usize] = 99;
         assert_ne!(
@@ -858,6 +1137,116 @@ mod tests {
         let idx = ((70 * w + 80) * 4) as usize;
         curr[idx] = 42;
         let dirty = compute_tile_dirty_rects(&prev, &curr, w, h, 64);
-        assert_eq!(dirty, vec![Bounds { x: 64, y: 64, width: 64, height: 64 }]);
+        assert_eq!(
+            dirty,
+            vec![Bounds {
+                x: 64,
+                y: 64,
+                width: 64,
+                height: 64
+            }]
+        );
+    }
+}
+
+#[cfg(test)]
+mod png_output_path_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_empty_traversal_and_wrong_extension() {
+        assert!(resolve_png_output_path("", None).is_err());
+        assert!(resolve_png_output_path("   ", None).is_err());
+        assert!(resolve_png_output_path("shots/../evil.png", None).is_err());
+        assert!(resolve_png_output_path("C://temp//frame.bmp", None).is_err());
+        assert!(resolve_png_output_path("frame", None).is_err());
+    }
+
+    #[test]
+    fn rejects_alternate_data_stream_colons() {
+        assert!(resolve_png_output_path("C://temp//innocent.txt:hidden.png", None).is_err());
+        let base = std::env::temp_dir().join("airi-cun-allowed-test");
+        std::fs::create_dir_all(&base).unwrap();
+        let ads = base.join("innocent.txt:hidden.png");
+        assert!(resolve_png_output_path(ads.to_str().unwrap(), Some(&base)).is_err());
+    }
+
+    #[test]
+    fn accepts_png_targets_without_an_allowed_dir() {
+        let resolved = resolve_png_output_path("C://temp//shots//frame.PNG", None).unwrap();
+        assert_eq!(resolved, PathBuf::from("C://temp//shots//frame.PNG"));
+    }
+
+    #[test]
+    fn keeps_allowed_dir_targets_inside_the_directory() {
+        let base = std::env::temp_dir().join("airi-cun-allowed-test");
+        std::fs::create_dir_all(&base).unwrap();
+        let inside = base.join("out").join("frame.png");
+        let resolved = resolve_png_output_path(inside.to_str().unwrap(), Some(&base)).unwrap();
+        assert!(resolved.starts_with(base.canonicalize().unwrap()));
+        assert!(resolved.to_string_lossy().ends_with("frame.png"));
+    }
+
+    #[test]
+    fn resolves_bare_relative_names_inside_the_allowed_directory() {
+        let base = std::env::temp_dir().join("airi-cun-allowed-test");
+        std::fs::create_dir_all(&base).unwrap();
+        let resolved = resolve_png_output_path("shot.png", Some(&base)).unwrap();
+        assert_eq!(resolved, base.canonicalize().unwrap().join("shot.png"));
+    }
+
+    #[test]
+    fn rejects_targets_outside_the_allowed_directory_without_creating_directories() {
+        let base = std::env::temp_dir().join("airi-cun-allowed-test");
+        std::fs::create_dir_all(&base).unwrap();
+        let outside = std::env::temp_dir().join("airi-cun-escape.png");
+        assert!(resolve_png_output_path(outside.to_str().unwrap(), Some(&base)).is_err());
+        // P0 regression: a rejected escape must not leave the not-yet-existing parent on disk.
+        let uncreated_parent = std::env::temp_dir().join("airi-cun-never-created");
+        let attempt = uncreated_parent.join("shot.png");
+        let _ = std::fs::remove_dir_all(&uncreated_parent);
+        assert!(resolve_png_output_path(attempt.to_str().unwrap(), Some(&base)).is_err());
+        assert!(!uncreated_parent.exists());
+        let traversal = Path::new(&base)
+            .join("sub")
+            .join("..")
+            .join("..")
+            .join("escape.png");
+        assert!(resolve_png_output_path(traversal.to_str().unwrap(), Some(&base)).is_err());
+    }
+
+    #[test]
+    fn rejects_prefix_components_that_would_replace_the_allowed_base() {
+        let base = std::env::temp_dir().join("airi-cun-allowed-test");
+        std::fs::create_dir_all(&base).unwrap();
+        // A UNC path whose host does not exist, and a path on a nonexistent drive, both have no
+        // existing ancestor on disk. Their `Component::Prefix` must not survive into the creation
+        // loop, where `PathBuf::join` would replace the allowed base outright.
+        assert!(resolve_png_output_path(
+            "\\\\nonexistent-airi-cun-host\\share\\shot.png",
+            Some(&base)
+        )
+        .is_err());
+        assert!(
+            resolve_png_output_path("\\\\.\\Unc-Volume\\missing\\shot.png", Some(&base)).is_err()
+        );
+        // A drive letter that does not exist on the test host fails the same way; the exact letter
+        // does not matter because the ancestor lookup finds nothing before the prefix check.
+        assert!(resolve_png_output_path("q:\\missing\\shot.png", Some(&base)).is_err());
+    }
+
+    #[test]
+    fn rejects_a_target_that_is_already_a_symbolic_link() {
+        let base = std::env::temp_dir().join("airi-cun-allowed-test");
+        std::fs::create_dir_all(&base).unwrap();
+        let real = base.join("real-target.png");
+        std::fs::write(&real, b"png").unwrap();
+        let link = base.join("link.png");
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&real, &link).is_ok() {
+            assert!(resolve_png_output_path(link.to_str().unwrap(), Some(&base)).is_err());
+            let _ = std::fs::remove_file(&link);
+        }
+        let _ = std::fs::remove_file(&real);
     }
 }

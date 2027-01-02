@@ -50,11 +50,23 @@ fn normalize_virtual_coords(x: f64, y: f64) -> (i32, i32) {
     }
 }
 
-fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS) -> INPUT {
+fn mouse_input(
+    dx: i32,
+    dy: i32,
+    mouse_data: u32,
+    flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
-            mi: MOUSEINPUT { dx, dy, mouseData: mouse_data, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: mouse_data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
         },
     }
 }
@@ -84,13 +96,32 @@ pub fn click_atomic(
         _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
     };
     let mut seq = Vec::with_capacity(1 + click_count.clamp(1, 3) as usize * 2);
-    seq.push(mouse_input(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK));
+    seq.push(mouse_input(
+        nx,
+        ny,
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    ));
     for _ in 0..click_count.clamp(1, 3) {
-        seq.push(mouse_input(nx, ny, 0, down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK));
-        seq.push(mouse_input(nx, ny, 0, up | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK));
+        seq.push(mouse_input(
+            nx,
+            ny,
+            0,
+            down | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        ));
+        seq.push(mouse_input(
+            nx,
+            ny,
+            0,
+            up | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        ));
     }
     if let Err(msg) = send_inputs(&seq) {
-        return Err(InputError { code: "send_input_failed", message: msg, observed: obs });
+        return Err(InputError {
+            code: "send_input_failed",
+            message: msg,
+            observed: obs,
+        });
     }
     Ok((obs, t0.elapsed().as_secs_f64() * 1000.0))
 }
@@ -135,7 +166,11 @@ pub fn type_text_atomic(
     }
     if !seq.is_empty() {
         if let Err(msg) = send_inputs(&seq) {
-            return Err(InputError { code: "send_input_failed", message: msg, observed: obs });
+            return Err(InputError {
+                code: "send_input_failed",
+                message: msg,
+                observed: obs,
+            });
         }
     }
     Ok((obs, t0.elapsed().as_secs_f64() * 1000.0))
@@ -148,7 +183,11 @@ fn vk_event(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
             ki: KEYBDINPUT {
                 wVk: vk,
                 wScan: 0,
-                dwFlags: if key_up { KEYEVENTF_KEYUP } else { Default::default() },
+                dwFlags: if key_up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    Default::default()
+                },
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -178,7 +217,11 @@ fn key_name_to_vk(name: &str) -> Option<VIRTUAL_KEY> {
         "alt" | "menu" => Some(VK_MENU),
         s if s.len() == 1 => {
             let b = s.as_bytes()[0].to_ascii_uppercase();
-            if b.is_ascii_alphanumeric() { Some(VIRTUAL_KEY(b as u16)) } else { None }
+            if b.is_ascii_alphanumeric() {
+                Some(VIRTUAL_KEY(b as u16))
+            } else {
+                None
+            }
         }
         _ => None,
     }
@@ -208,7 +251,11 @@ pub fn press_keys_atomic(
     }
     if !seq.is_empty() {
         if let Err(msg) = send_inputs(&seq) {
-            return Err(InputError { code: "send_input_failed", message: msg, observed: obs });
+            return Err(InputError {
+                code: "send_input_failed",
+                message: msg,
+                observed: obs,
+            });
         }
     }
     Ok((obs, t0.elapsed().as_secs_f64() * 1000.0))
@@ -241,8 +288,8 @@ pub fn scroll_atomic(
     let mut cursor_pinned = false;
     if obs.bounds.width > 0 && obs.bounds.height > 0 {
         let mut pt = POINT::default();
-        let inside = unsafe { GetCursorPos(&mut pt).is_ok() }
-            && point_in_bounds(pt.x, pt.y, &obs.bounds);
+        let inside =
+            unsafe { GetCursorPos(&mut pt).is_ok() } && point_in_bounds(pt.x, pt.y, &obs.bounds);
         if !inside {
             let (cx, cy) = window_center_point(&obs.bounds);
             let (nx, ny) = normalize_virtual_coords(cx, cy);
@@ -263,7 +310,11 @@ pub fn scroll_atomic(
     }
     if !seq.is_empty() {
         if let Err(msg) = send_inputs(&seq) {
-            return Err(InputError { code: "send_input_failed", message: msg, observed: obs });
+            return Err(InputError {
+                code: "send_input_failed",
+                message: msg,
+                observed: obs,
+            });
         }
     }
     Ok((obs, cursor_pinned, t0.elapsed().as_secs_f64() * 1000.0))
@@ -275,13 +326,71 @@ mod tests {
 
     #[test]
     fn point_in_bounds_and_center_check_window_edges() {
-        let b = Bounds { x: 100, y: 200, width: 400, height: 300 };
+        let b = Bounds {
+            x: 100,
+            y: 200,
+            width: 400,
+            height: 300,
+        };
         assert!(point_in_bounds(100, 200, &b));
         assert!(point_in_bounds(499, 499, &b));
         assert!(!point_in_bounds(99, 200, &b));
         assert!(!point_in_bounds(500, 499, &b));
         assert!(!point_in_bounds(200, 500, &b));
         assert_eq!(window_center_point(&b), (300.0, 350.0));
-        assert!(!point_in_bounds(0, 0, &Bounds { x: 0, y: 0, width: 0, height: 0 }));
+        assert!(!point_in_bounds(
+            0,
+            0,
+            &Bounds {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0
+            }
+        ));
+    }
+}
+
+#[cfg(test)]
+mod key_mapping_tests {
+    use super::key_name_to_vk;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VIRTUAL_KEY, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_NEXT, VK_RETURN, VK_SHIFT,
+        VK_SPACE, VK_TAB,
+    };
+
+    fn is(vk: Option<VIRTUAL_KEY>, expected: u16) -> bool {
+        vk.is_some_and(|key| key.0 == expected)
+    }
+
+    #[test]
+    fn maps_modifier_navigation_and_named_keys() {
+        assert!(is(key_name_to_vk("ctrl"), VK_CONTROL.0));
+        assert!(is(key_name_to_vk("Control"), VK_CONTROL.0));
+        assert!(is(key_name_to_vk("shift"), VK_SHIFT.0));
+        assert!(is(key_name_to_vk("enter"), VK_RETURN.0));
+        assert!(is(key_name_to_vk("return"), VK_RETURN.0));
+        assert!(is(key_name_to_vk("esc"), VK_ESCAPE.0));
+        assert!(is(key_name_to_vk("space"), VK_SPACE.0));
+        assert!(is(key_name_to_vk("tab"), VK_TAB.0));
+        assert!(is(key_name_to_vk("del"), VK_DELETE.0));
+        assert!(is(key_name_to_vk("pagedown"), VK_NEXT.0));
+        assert!(is(key_name_to_vk("ArrowDown"), VK_DOWN.0));
+    }
+
+    #[test]
+    fn maps_single_alphanumeric_letters_case_insensitively() {
+        assert!(is(key_name_to_vk("a"), 0x41));
+        assert!(is(key_name_to_vk("Z"), 0x5A));
+        assert!(is(key_name_to_vk(" 5 "), 0x35));
+    }
+
+    #[test]
+    fn rejects_unknown_names_multi_char_words_and_symbols() {
+        assert!(key_name_to_vk("ctrll").is_none());
+        assert!(key_name_to_vk("f5").is_none());
+        assert!(key_name_to_vk("").is_none());
+        assert!(key_name_to_vk("!").is_none());
+        assert!(key_name_to_vk("meta").is_none());
     }
 }
