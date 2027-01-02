@@ -161,6 +161,9 @@ fn walk_element(
                 }
             }
         }
+    } else if unsafe { walker.GetFirstChildElement(elem) }.is_ok() {
+        // Descendants exist beyond max_depth or max_nodes, so the returned subtree is incomplete.
+        *truncated = true;
     }
 
     Some(UiaNode {

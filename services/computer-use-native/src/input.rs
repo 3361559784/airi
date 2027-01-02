@@ -153,7 +153,8 @@ pub fn type_text_atomic(
     expected: Option<&ExpectedForeground>,
 ) -> Result<(ForegroundInfo, f64), InputError> {
     let t0 = Instant::now();
-    let obs = verify_foreground(expected)?;
+    // Build the full UTF-16 input buffer before verifying foreground focus so large text payloads
+    // do not widen the TOCTOU window between the foreground check and SendInput.
     let mut seq = Vec::with_capacity(text.len() * 2 + 2);
     for code_unit in text.encode_utf16() {
         seq.push(INPUT {
@@ -185,6 +186,7 @@ pub fn type_text_atomic(
         seq.push(vk_event(VK_RETURN, false));
         seq.push(vk_event(VK_RETURN, true));
     }
+    let obs = verify_foreground(expected)?;
     if !seq.is_empty() {
         if let Err(msg) = send_inputs(&seq) {
             return Err(InputError {

@@ -305,12 +305,32 @@ pub fn focus_reached_target(target_hwnd: u64, observed: &ForegroundInfo) -> bool
     target_hwnd != 0 && observed.hwnd == target_hwnd
 }
 
+pub fn app_name_matches_focus(candidate_app: &str, requested_app: &str) -> bool {
+    let needle = requested_app.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let hay = candidate_app.trim().to_ascii_lowercase();
+    if hay.is_empty() {
+        return false;
+    }
+    let hay_stem = hay.strip_suffix(".exe").unwrap_or(&hay);
+    let needle_stem = needle.strip_suffix(".exe").unwrap_or(&needle);
+    hay == needle || hay_stem == needle_stem
+}
+
 pub fn focus_window(app: &str, window_title: Option<&str>) -> FocusResult {
-    let candidates = enumerate_windows(64, Some(app));
+    // Enumerate without the substring title filter so an unrelated process whose title mentions
+    // `app` cannot hijack focus; match `app` strictly against the executable name and reserve
+    // `windowTitle` for title matching.
+    let candidates = enumerate_windows(200, None);
     let title_needle = window_title
         .map(|t| t.trim().to_lowercase())
         .filter(|t| !t.is_empty());
     let Some(target) = candidates.into_iter().find(|w| {
+        if !app_name_matches_focus(&w.app_name, app) {
+            return false;
+        }
         if let Some(ref needle) = title_needle {
             w.title.to_lowercase().contains(needle)
         } else {
@@ -362,5 +382,14 @@ mod tests {
                 ..obs.clone()
             }
         ));
+    }
+
+    #[test]
+    fn app_name_matches_focus_checks_executable_only() {
+        assert!(app_name_matches_focus("Code.exe", "code"));
+        assert!(app_name_matches_focus("notepad.exe", "Notepad.EXE"));
+        assert!(!app_name_matches_focus("chrome.exe", "notepad"));
+        assert!(!app_name_matches_focus("barcode.exe", "code"));
+        assert!(!app_name_matches_focus("notepad.exe", "  "));
     }
 }

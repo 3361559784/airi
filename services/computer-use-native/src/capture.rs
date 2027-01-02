@@ -689,11 +689,7 @@ impl DxgiDuplicator {
                     self.last_digest = Some(digest.clone());
                     self.last_roi = roi_bounds.cloned();
 
-                    let caller_matches = match last_digest {
-                        Some(d) => d == digest.as_str(),
-                        None => true,
-                    };
-                    if delta_only && caller_matches {
+                    if delta_only && delta_digest_matches(last_digest, digest.as_str()) {
                         return Ok(DxgiCaptureOutcome::Captured(CaptureResult {
                             backend: "dxgi",
                             unchanged: true,
@@ -707,7 +703,10 @@ impl DxgiDuplicator {
                         }));
                     }
                     let saved_path =
-                        write_png(out_path, bgra, self.width, self.height, allowed_dir)?;
+                        match write_png(out_path, bgra, self.width, self.height, allowed_dir) {
+                            Ok(path) => path,
+                            Err(err) => return Ok(DxgiCaptureOutcome::OutputError(err)),
+                        };
                     return Ok(DxgiCaptureOutcome::Captured(CaptureResult {
                         backend: "dxgi",
                         unchanged: false,
@@ -739,11 +738,7 @@ impl DxgiDuplicator {
                 self.last_bgra_stale = true;
             }
             let prev_digest = self.last_digest.clone().unwrap_or_default();
-            let caller_matches = match last_digest {
-                Some(d) => !prev_digest.is_empty() && d == prev_digest.as_str(),
-                None => !prev_digest.is_empty(),
-            };
-            if caller_matches {
+            if delta_digest_matches(last_digest, prev_digest.as_str()) {
                 return Ok(DxgiCaptureOutcome::Captured(CaptureResult {
                     backend: "dxgi",
                     unchanged: true,
@@ -768,11 +763,7 @@ impl DxgiDuplicator {
         self.last_digest = Some(digest.clone());
         self.last_roi = roi_bounds.cloned();
 
-        let caller_matches = match last_digest {
-            Some(d) => d == digest.as_str(),
-            None => false,
-        };
-        if delta_only && caller_matches {
+        if delta_only && delta_digest_matches(last_digest, digest.as_str()) {
             self.last_bgra = Some(bgra);
             return Ok(DxgiCaptureOutcome::Captured(CaptureResult {
                 backend: "dxgi",
@@ -787,7 +778,13 @@ impl DxgiDuplicator {
             }));
         }
 
-        let saved_path = write_png(out_path, &bgra, self.width, self.height, allowed_dir)?;
+        let saved_path = match write_png(out_path, &bgra, self.width, self.height, allowed_dir) {
+            Ok(path) => path,
+            Err(err) => {
+                self.last_bgra = Some(bgra);
+                return Ok(DxgiCaptureOutcome::OutputError(err));
+            }
+        };
         self.last_bgra = Some(bgra);
 
         Ok(DxgiCaptureOutcome::Captured(CaptureResult {
@@ -804,8 +801,13 @@ impl DxgiDuplicator {
     }
 }
 
+pub fn delta_digest_matches(last_digest: Option<&str>, current_digest: &str) -> bool {
+    !current_digest.is_empty() && last_digest == Some(current_digest)
+}
+
 enum DxgiCaptureOutcome {
     Captured(CaptureResult),
+    OutputError(String),
     AccessLost,
     FallbackNeeded,
 }
@@ -875,10 +877,16 @@ impl ScreenCapturer {
                         self.dxgi = Some(dup);
                         return Ok(res);
                     }
+                    Ok(DxgiCaptureOutcome::OutputError(err)) => {
+                        // A rejected output path or file-write error is not a DXGI failure; keep
+                        // the duplicator active instead of permanently downgrading to GDI.
+                        self.dxgi = Some(dup);
+                        return Err(err);
+                    }
                     Ok(DxgiCaptureOutcome::AccessLost) => {
                         drop(dup);
                         if let Ok(mut fresh) = DxgiDuplicator::new() {
-                            if let Ok(DxgiCaptureOutcome::Captured(res)) = fresh.capture(
+                            match fresh.capture(
                                 out_path,
                                 delta_only,
                                 last_digest,
@@ -886,10 +894,18 @@ impl ScreenCapturer {
                                 t0,
                                 allowed_dir.as_deref(),
                             ) {
-                                self.dxgi = Some(fresh);
-                                return Ok(res);
+                                Ok(DxgiCaptureOutcome::Captured(res)) => {
+                                    self.dxgi = Some(fresh);
+                                    return Ok(res);
+                                }
+                                Ok(DxgiCaptureOutcome::OutputError(err)) => {
+                                    self.dxgi = Some(fresh);
+                                    return Err(err);
+                                }
+                                _ => {
+                                    self.dxgi = Some(fresh);
+                                }
                             }
-                            self.dxgi = Some(fresh);
                         }
                     }
                     Ok(DxgiCaptureOutcome::FallbackNeeded) => {
@@ -946,6 +962,8 @@ impl ScreenCapturer {
             let old = SelectObject(hdc_mem, hbm);
 
             let blt_ok = BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, 0, 0, SRCCOPY).is_ok();
+            // Win32 GetDIBits requires the bitmap not to be selected into a DC during readback.
+            SelectObject(hdc_mem, old);
 
             let mut bmi = BITMAPINFO::default();
             bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -974,7 +992,6 @@ impl ScreenCapturer {
                 0
             };
 
-            SelectObject(hdc_mem, old);
             let _ = DeleteObject(hbm);
             let _ = DeleteDC(hdc_mem);
             ReleaseDC(None, hdc_screen);
@@ -1233,6 +1250,14 @@ mod png_output_path_tests {
         // A drive letter that does not exist on the test host fails the same way; the exact letter
         // does not matter because the ancestor lookup finds nothing before the prefix check.
         assert!(resolve_png_output_path("q:\\missing\\shot.png", Some(&base)).is_err());
+    }
+
+    #[test]
+    fn delta_digest_matches_requires_an_explicit_matching_digest() {
+        assert!(!delta_digest_matches(None, "abc123"));
+        assert!(!delta_digest_matches(Some(""), ""));
+        assert!(!delta_digest_matches(Some("other"), "abc123"));
+        assert!(delta_digest_matches(Some("abc123"), "abc123"));
     }
 
     #[test]
