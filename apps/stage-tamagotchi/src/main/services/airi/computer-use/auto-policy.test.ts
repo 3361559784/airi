@@ -58,45 +58,22 @@ describe('command auto cage', () => {
     expect(decideCommandAuto(snapshot('Test-Path package.json', { executorPlatform: 'win32', effectiveCwd: 'C:\\work', executorCwd: 'C:\\work' }), 'C:\\work')).toMatchObject({ outcome: 'allow' })
   })
 
-  it('allows safe workspace-scoped read-only exploration but refuses unsafe search flags and Ask fast path widening', () => {
+  it('allows explicit workspace file reads while refusing content-search commands and Ask fast path widening', () => {
     const root = mkdtempSync(join(tmpdir(), 'auto-cage-ro-'))
     try {
       const hostPlatform = process.platform === 'win32' ? 'win32' : 'linux'
       const roSnap = (cmd: string) => snapshot(cmd, { effectiveCwd: root, executorCwd: root, executorPlatform: hostPlatform })
       expect(decideCommandAuto(roSnap('cat src/index.ts'), root)).toMatchObject({ outcome: 'allow' })
-      expect(decideCommandAuto(roSnap('rg hello src'), root)).toMatchObject({ outcome: 'allow' })
       expect(decideCommandAuto(roSnap('head -n 20 src/index.ts'), root)).toMatchObject({ outcome: 'allow' })
-      expect(decideCommandAuto(roSnap('rg --pre evil hello src'), root).outcome).toBe('refuse')
-      expect(decideCommandAuto(roSnap('rg --hostname-bin evil hello src'), root).outcome).toBe('refuse')
-      expect(decideCommandAuto(roSnap('grep -f ../secret hello src'), root).outcome).toBe('refuse')
       expect(decideCommandAuto(roSnap('cat ../outside.txt'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('cat .env'), root).outcome).toBe('refuse')
+      // Content-search commands can scan ignored secret files without naming them in argv, so Command Auto refuses them.
+      expect(decideCommandAuto(roSnap('grep -r OPENAI_API_KEY .'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('rg hello src'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('findstr -i hello notes.txt'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('Select-String -Path README.md -Pattern hello'), root).outcome).toBe('refuse')
       expect(isAskReadOnlyCommand(roSnap('cat src/index.ts'))).toBe(false)
-      expect(isAskReadOnlyCommand(roSnap('rg hello src'))).toBe(false)
       expect(isAskReadOnlyCommand(roSnap('Get-Content README.md'))).toBe(false)
-    }
-    finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('refuses symlink-following search flags and findstr disk-list options', () => {
-    const root = mkdtempSync(join(tmpdir(), 'auto-cage-ro-follow-'))
-    try {
-      const roSnap = (cmd: string) => snapshot(cmd, { effectiveCwd: root, executorCwd: root, executorPlatform: process.platform === 'win32' ? 'win32' : 'linux' })
-      expect(decideCommandAuto(roSnap('rg -L secret src'), root).outcome).toBe('refuse')
-      expect(decideCommandAuto(roSnap('rg --follow secret src'), root).outcome).toBe('refuse')
-      expect(decideCommandAuto(roSnap('rg -jL secret src'), root).outcome).toBe('refuse')
-      expect(decideCommandAuto(roSnap('grep -R secret src'), root).outcome).toBe('refuse')
-      expect(decideCommandAuto(roSnap('grep --dereference-recursive secret src'), root).outcome).toBe('refuse')
-      expect(decideCommandAuto(roSnap('findstr /G:C:\\outside\\patterns.txt hello'), root).outcome).toBe('refuse')
-      expect(decideCommandAuto(roSnap('findstr /f:files.txt hello'), root).outcome).toBe('refuse')
-      expect(decideCommandAuto(roSnap('findstr /d:C:\\outside hello'), root).outcome).toBe('refuse')
-      // findstr also accepts dash aliases for the same options.
-      expect(decideCommandAuto(roSnap('findstr -g:C:\\outside\\patterns.txt hello'), root).outcome).toBe('refuse')
-      expect(decideCommandAuto(roSnap('findstr -F:lists.txt hello'), root).outcome).toBe('refuse')
-      // Lowercase grep -r (no dereference) and plain findstr stay allowed.
-      expect(decideCommandAuto(roSnap('grep -r secret src'), root)).toMatchObject({ outcome: 'allow' })
-      expect(decideCommandAuto(roSnap('findstr -i hello notes.txt'), root)).toMatchObject({ outcome: 'allow' })
     }
     finally {
       rmSync(root, { recursive: true, force: true })

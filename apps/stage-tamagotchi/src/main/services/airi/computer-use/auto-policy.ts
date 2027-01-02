@@ -27,10 +27,6 @@ const READ_ONLY_WORKSPACE = new Set([
   'wc',
   'stat',
   'test-path',
-  'select-string',
-  'findstr',
-  'rg',
-  'grep',
 ])
 const READ_ONLY_GIT = new Set(['log'])
 const DELETE_COMMANDS = new Set(['rm', 'del', 'remove-item'])
@@ -501,57 +497,11 @@ function parseSimpleCommand(command: string, platform: string): string[] | undef
 function isReadOnlyCommand(tokens: string[]): boolean {
   const name = commandName(tokens[0])
   if (READ_ONLY_WORKSPACE.has(name))
-    return !hasUnsafeReadOnlyFlags(name, tokens)
+    return true
   if (name !== 'git')
     return false
   const subcommand = tokens[1]?.toLowerCase()
   return subcommand !== undefined && READ_ONLY_GIT.has(subcommand) && gitReadOnlyArgs(tokens)
-}
-
-function hasUnsafeReadOnlyFlags(name: string, tokens: readonly string[]): boolean {
-  if (name === 'findstr') {
-    // findstr accepts slash-prefixed options and also dash aliases (`-g:` etc.). /G, /F, and /D
-    // pull patterns, file lists, or directory lists from disk, so they can read outside the
-    // workspace even when the query itself looks harmless.
-    for (const token of tokens.slice(1)) {
-      const lower = token.toLowerCase()
-      if (!lower.startsWith('/') && !lower.startsWith('-'))
-        continue
-      const letter = lower.slice(1).replace(/^:/, '')[0]
-      if (letter === 'g' || letter === 'f' || letter === 'd')
-        return true
-    }
-    return false
-  }
-  if (name !== 'rg' && name !== 'grep')
-    return false
-  for (const token of tokens.slice(1)) {
-    const lower = token.toLowerCase()
-    if (lower === '-f' || lower === '--file' || lower.startsWith('--file=')
-      || lower === '--pre' || lower.startsWith('--pre=')
-      || lower === '--pre-glob' || lower.startsWith('--pre-glob=')
-      || lower === '--hostname-bin' || lower.startsWith('--hostname-bin=')
-      || lower === '--exclude-from' || lower.startsWith('--exclude-from=')
-      || lower === '--ignore-file' || lower.startsWith('--ignore-file=')) {
-      return true
-    }
-    // Symlink-following search escapes the workspace through links that resolvePathToken cannot see:
-    // rg -L / --follow, and grep -R / --dereference-recursive. grep -r and rg lowercase -r stay safe.
-    if (name === 'rg' && (token === '-L' || lower === '--follow' || lower.startsWith('--follow=')))
-      return true
-    if (name === 'grep' && (token === '-R' || lower === '--dereference-recursive'))
-      return true
-    if (token.startsWith('-') && !token.startsWith('--')) {
-      const letters = token.slice(1)
-      if (letters.includes('f'))
-        return true
-      if (name === 'rg' && letters.includes('L'))
-        return true
-      if (name === 'grep' && letters.includes('R'))
-        return true
-    }
-  }
-  return false
 }
 
 function gitReadOnlyArgs(tokens: string[]): boolean {

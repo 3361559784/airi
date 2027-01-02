@@ -3,7 +3,7 @@ import type { ApprovalGrantDetails, ApprovalGrantMode, TurboLane } from '../../s
 import type { ApprovalConsent } from '../composables/use-session-approval'
 
 import { ChatApprovalActions, ChatApprovalCheck } from '@proj-airi/stage-ui/components/scenarios/chat'
-import { AnimatedHeight } from '@proj-airi/ui'
+import { AnimatedHeight, Input } from '@proj-airi/ui'
 import { differenceInMinutes } from 'date-fns'
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -35,6 +35,7 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const terminal = computed(() => props.lane === 'terminal')
 const customAppInput = ref('')
+const customAppInputId = computed(() => `approval-${props.lane}-add-app-input`)
 
 function formatAppList(appName?: string, allowedApps?: readonly string[]) {
   if (allowedApps && allowedApps.length > 0)
@@ -174,23 +175,32 @@ const facts = computed(() => {
               <span :class="['truncate']">{{ app }}</span>
             </ChatApprovalCheck>
           </div>
-          <div :class="['flex items-center gap-1 pt-0.5']">
-            <input
-              v-model="customAppInput"
-              type="text"
-              data-testid="approval-computer_use-add-app-input"
-              :placeholder="t('tamagotchi.stage.chat-window.computer-tools.approval-computer-use-auto-add-app-placeholder')"
-              :class="['min-w-0 flex-1 rounded border border-neutral-300/80 bg-white px-2 py-1 text-xs text-neutral-800 outline-none focus:border-primary-500 dark:border-white/15 dark:bg-neutral-900 dark:text-neutral-100']"
-              @keydown.enter.prevent="submitCustomApp"
+          <div :class="['flex flex-col gap-1 pt-0.5']">
+            <label
+              :for="customAppInputId"
+              :class="['text-[11px] font-medium text-neutral-600 dark:text-neutral-300']"
             >
-            <button
-              type="button"
-              data-testid="approval-computer_use-add-app-btn"
-              :class="['shrink-0 cursor-pointer rounded bg-primary-500/12 px-2 py-1 text-xs font-medium text-primary-700 transition-colors hover:bg-primary-500/20 dark:text-primary-300']"
-              @click="submitCustomApp"
-            >
-              {{ t('tamagotchi.stage.chat-window.computer-tools.approval-computer-use-auto-add-app') }}
-            </button>
+              {{ t('tamagotchi.stage.chat-window.computer-tools.approval-computer-use-auto-add-app-label') }}
+            </label>
+            <div :class="['flex items-center gap-1']">
+              <Input
+                :id="customAppInputId"
+                v-model="customAppInput"
+                type="text"
+                data-testid="approval-computer_use-add-app-input"
+                :placeholder="t('tamagotchi.stage.chat-window.computer-tools.approval-computer-use-auto-add-app-placeholder')"
+                :class="['min-w-0 flex-1 text-xs']"
+                @keydown.enter.prevent="submitCustomApp"
+              />
+              <button
+                type="button"
+                data-testid="approval-computer_use-add-app-btn"
+                :class="['shrink-0 cursor-pointer rounded bg-primary-500/12 px-2 py-1 text-xs font-medium text-primary-700 transition-colors hover:bg-primary-500/20 dark:text-primary-300']"
+                @click="submitCustomApp"
+              >
+                {{ t('tamagotchi.stage.chat-window.computer-tools.approval-computer-use-auto-add-app') }}
+              </button>
+            </div>
           </div>
         </div>
         <ChatApprovalCheck

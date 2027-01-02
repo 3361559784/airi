@@ -120,7 +120,8 @@ docs:
     approval-command-auto-refused-fact: Commands outside the workspace, privilege changes, and secret access are refused.
     approval-computer-use-auto-fact: AIRI reviews each action, then runs it in {app}.
     approval-computer-use-auto-apps: Authorized apps for this task
-    approval-computer-use-auto-add-app-placeholder: Add app name (e.g. Code.exe)
+    approval-computer-use-auto-add-app-label: Add another app
+    approval-computer-use-auto-add-app-placeholder: App name, for example Code.exe
     approval-computer-use-auto-add-app: Add
     approval-computer-use-auto-edit-apps: Edit apps
     approval-computer-use-auto-refused-fact: Other apps, password managers, wallets, the clipboard, and secret access are refused.
