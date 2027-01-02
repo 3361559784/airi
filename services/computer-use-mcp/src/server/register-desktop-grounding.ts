@@ -352,11 +352,11 @@ export function registerDesktopGroundingTools(params: {
       }
 
       // Snapshot IDs, capture times, coordinates and pixel noise cannot renew a decision budget.
+      // Candidate order and `t_*` IDs stay in the digest so reordered targets cannot trigger an unchanged skip.
       const limit = maxTargets !== undefined ? Math.max(4, Math.min(40, Math.floor(maxTargets))) : 40
       const targets = snapshot.targetCandidates.slice(0, limit)
         .filter(({ source }) => source === 'ax' ? !snapshot.staleFlags.ax : !snapshot.staleFlags.chromeSemantic)
-        .map(({ source, role, label, focused, enabled }) => JSON.stringify([source, role, label, focused, enabled]))
-        .sort()
+        .map(({ id, source, role, label, focused, enabled, confidence }) => JSON.stringify([id, source, role, label, focused, enabled, confidence]))
       const page = snapshot.staleFlags.chromeSemantic ? undefined : snapshot.chromeSemanticSnapshot?.pageTitle
       const digestable = Boolean(targets.length || page || (!snapshot.staleFlags.screenshot && snapshot.foregroundApp !== 'unknown'))
       const observationDigest = digestable

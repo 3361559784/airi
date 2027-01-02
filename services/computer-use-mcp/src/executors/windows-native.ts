@@ -119,9 +119,11 @@ export function createWindowsNativeExecutor(
   const binaryPath = options.binaryPath ?? config.windowsNative?.binaryPath
   const spawnFn = options.spawnFn ?? ((cmd: string, args: string[]) => spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }))
   const requestTimeoutMs = options.requestTimeoutMs ?? config.timeoutMs
+  const startupTimeoutMs = options.requestTimeoutMs ?? config.windowsNative?.startupTimeoutMs ?? requestTimeoutMs
 
   let child: ChildProcessWithoutNullStreams | undefined
   let rl: Interface | undefined
+  let daemonReady = false
   let nextId = 1
   let nextSnapshotId = 1
   let lastScreenshotDigest: string | undefined
@@ -151,6 +153,7 @@ export function createWindowsNativeExecutor(
     mkdirSync(config.screenshotsDir, { recursive: true })
     const proc = spawnFn(binaryPath, ['--allowed-output-dir', config.screenshotsDir])
     child = proc
+    daemonReady = false
     rl = createInterface({ input: proc.stdout })
     rl.on('line', (line) => {
       const trimmed = line.trim()
@@ -163,6 +166,7 @@ export function createWindowsNativeExecutor(
       catch {
         return
       }
+      daemonReady = true
       if (typeof parsed.id === 'number') {
         const entry = pending.get(parsed.id)
         if (entry) {
@@ -175,6 +179,7 @@ export function createWindowsNativeExecutor(
     proc.once('exit', (code, signal) => {
       if (child === proc) {
         child = undefined
+        daemonReady = false
         rl?.close()
         rl = undefined
       }
@@ -186,6 +191,7 @@ export function createWindowsNativeExecutor(
       // `!child.killed && child.exitCode === null` and every later rpc() reuses a zombie pipe.
       if (child === proc) {
         child = undefined
+        daemonReady = false
         rl?.close()
         rl = undefined
       }
@@ -196,12 +202,13 @@ export function createWindowsNativeExecutor(
 
   const rpc = async (method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> => {
     const proc = ensureDaemon()
+    const timeoutMs = daemonReady ? requestTimeoutMs : startupTimeoutMs
     const id = nextId++
     const response = await new Promise<NativeResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id)
-        reject(new WindowsNativeExecutorError('rpc_timeout', `windows-native ${method} timed out after ${requestTimeoutMs}ms`))
-      }, requestTimeoutMs)
+        reject(new WindowsNativeExecutorError('rpc_timeout', `windows-native ${method} timed out after ${timeoutMs}ms`))
+      }, timeoutMs)
       pending.set(id, { resolve, reject, timer })
       proc.stdin.write(`${JSON.stringify({ id, method, params })}\n`, (err) => {
         if (err) {
@@ -418,6 +425,12 @@ export function createWindowsNativeExecutor(
       return actionResult([`pressed keys [${input.keys.join('+')}] via atomic windows-native SendInput`])
     },
     scroll: async (input: ScrollActionInput, callOptions): Promise<ExecutorActionResult> => {
+      if (input.x !== undefined || input.y !== undefined) {
+        throw new WindowsNativeExecutorError(
+          'unsupported_scroll_coords',
+          'windows-native scroll pins to the verified foreground window and does not accept explicit x/y coordinates',
+        )
+      }
       const expectedForeground = buildExpectedForeground(callOptions)
       const res = await rpc('scroll', {
         deltaX: input.deltaX ?? 0,

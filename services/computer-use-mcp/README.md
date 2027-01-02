@@ -4,7 +4,7 @@ This package executes desktop, terminal, browser, and workflow operations for AI
 AIRI owns planning and the Desktop Host approval in the chat.
 This package owns execution, workflow steps, trace, and the service approval mode.
 
-Windows observation and input use the AUV runner.
+Windows observation and input use the AUV runner or the optional `windows-native` Rust sidecar.
 Terminal launches processes.
 The Desktop Host modes `ask`, `auto`, and `full` are in `apps/stage-tamagotchi/README.md`.
 They do not replace `actions`, `all`, and `never` in this service.
@@ -18,6 +18,11 @@ They do not replace `actions`, `all`, and `never` in this service.
 - `auv`
   - current Windows primary backend
   - each mutation keeps the Host approval gate and a fresh target-window binding
+- `windows-native`
+  - optional Windows backend backed by `services/computer-use-native`
+  - uses native Win32 UI Automation, DXGI capture, and atomic foreground checks before `SendInput`
+  - set `COMPUTER_USE_EXECUTOR=windows-native` and point `COMPUTER_USE_NATIVE_BIN` to `computer-use-native.exe`
+  - optional `COMPUTER_USE_NATIVE_STARTUP_TIMEOUT_MS` sets the initial sidecar startup timeout in milliseconds (default `10000`)
 - `auv-wayland`
   - current Linux Wayland primary backend
 - `macos-local`

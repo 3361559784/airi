@@ -316,4 +316,49 @@ describe('createWindowsNativeExecutor', () => {
     expect(sanitizeScreenshotLabel('///')).toBe('screen')
     expect(sanitizeScreenshotLabel(undefined)).toBe('screen')
   })
+
+  it('rejects explicit x/y scroll coordinates instead of ignoring them', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'airi-win-native-scroll-coords-'))
+    dirs.push(dir)
+    const mock = createMockDaemon(() => ({ ok: true, result: {} }))
+    const executor = createWindowsNativeExecutor(
+      createTestConfig({ executor: 'windows-native', sessionRoot: dir, screenshotsDir: dir }),
+      { binaryPath: 'mock-native.exe', spawnFn: () => mock },
+    )
+
+    await expect(executor.scroll({ x: 100, y: 200, deltaX: 0, deltaY: -120 })).rejects.toMatchObject({
+      name: 'WindowsNativeExecutorError',
+      code: 'unsupported_scroll_coords',
+    })
+    await executor.close?.()
+  })
+
+  it('uses windowsNative.startupTimeoutMs for the initial RPC before falling back to timeoutMs', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'airi-win-native-startup-timeout-'))
+    dirs.push(dir)
+    const silent = new EventEmitter() as ChildProcessWithoutNullStreams & { killed: boolean, exitCode: number | null }
+    silent.stdin = new PassThrough()
+    silent.stdout = new PassThrough()
+    silent.stderr = new PassThrough()
+    silent.killed = false
+    silent.exitCode = null
+    silent.kill = () => {
+      silent.killed = true
+      return true
+    }
+
+    const executor = createWindowsNativeExecutor(
+      createTestConfig({
+        executor: 'windows-native',
+        sessionRoot: dir,
+        screenshotsDir: dir,
+        timeoutMs: 5000,
+        windowsNative: { binaryPath: 'mock-native.exe', startupTimeoutMs: 40 },
+      }),
+      { binaryPath: 'mock-native.exe', spawnFn: () => silent },
+    )
+
+    await expect(executor.getForegroundContext()).rejects.toThrow('timed out after 40ms')
+    await executor.close?.()
+  })
 })

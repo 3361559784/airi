@@ -865,6 +865,49 @@ describe('registerDesktopGroundingTools', () => {
     expect(changed.content.some(part => part.type === 'image')).toBe(true)
     expect(changed._meta).not.toHaveProperty('unchanged')
   })
+
+  it('invalidates deltaOnly digest when candidate order swaps target IDs', async () => {
+    const { runtime, executeAction } = createRuntime()
+    const makeSnapshot = (snapshotId: string, labels: [string, string]) => ({
+      snapshotId,
+      capturedAt: new Date().toISOString(),
+      foregroundApp: 'Notepad',
+      windows: [],
+      screenshot: {
+        dataBase64: 'ZmFrZS1wbmc=',
+        mimeType: 'image/png',
+        path: '/tmp/shot.png',
+        capturedAt: new Date().toISOString(),
+        width: 800,
+        height: 600,
+      },
+      targetCandidates: labels.map((label, idx) => ({
+        id: `t_${idx}`,
+        source: 'ax',
+        appName: 'Notepad',
+        role: 'button',
+        label,
+        bounds: { x: idx * 40, y: 10, width: 30, height: 20 },
+        confidence: 0.9,
+        interactable: true,
+        focused: false,
+        enabled: true,
+      })),
+      staleFlags: { screenshot: false, ax: false, chromeSemantic: false },
+    })
+
+    captureDesktopGroundingMock.mockResolvedValueOnce(makeSnapshot('dg_ord_1', ['Save', 'Cancel']))
+    captureDesktopGroundingMock.mockResolvedValueOnce(makeSnapshot('dg_ord_2', ['Cancel', 'Save']))
+
+    const { server, invoke } = createMockServer()
+    registerDesktopGroundingTools({ server, runtime, executeAction })
+
+    const first = await invoke('computer_observe', { includeScreenshot: false, maxTargets: 4 })
+    const reordered = await invoke('computer_observe', { deltaOnly: true, includeScreenshot: false, maxTargets: 4 })
+
+    expect(reordered._meta).not.toHaveProperty('unchanged')
+    expect(reordered._meta?.observationDigest).not.toBe(first._meta?.observationDigest)
+  })
 })
 
 function executionIdFrom(result: CallToolResult) {
