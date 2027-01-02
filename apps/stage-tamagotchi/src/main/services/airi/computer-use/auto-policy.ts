@@ -13,17 +13,20 @@ export type AutoDecision
     | { outcome: 'refuse', reason: string }
     | { outcome: 'review', reason: string, card: AutoApprovalCard }
 
+const READ_ONLY_FILE_READ = new Set([
+  'cat',
+  'type',
+  'get-content',
+  'head',
+  'tail',
+])
 const READ_ONLY_WORKSPACE = new Set([
   'pwd',
   'ls',
   'dir',
   'get-location',
   'get-childitem',
-  'cat',
-  'type',
-  'get-content',
-  'head',
-  'tail',
+  ...READ_ONLY_FILE_READ,
   'wc',
   'stat',
   'test-path',
@@ -71,6 +74,14 @@ const SECRET_NAMES = new Set([
   '.aws',
   '.gnupg',
   '.netrc',
+  '.npmrc',
+  '.pypirc',
+  '.yarnrc',
+  '.yarnrc.yml',
+  '.git-credentials',
+  '.envrc',
+  '.kube',
+  '.docker',
   'id_rsa',
   'id_ed25519',
   'credentials',
@@ -78,6 +89,7 @@ const SECRET_NAMES = new Set([
   'secrets',
   'keychain',
 ])
+const SECRET_EXTENSIONS = ['.pem', '.key', '.p12', '.pfx', '.kdbx'] as const
 const DESKTOP_ALLOW = new Set(['wait'])
 const DESKTOP_REVIEW = new Set([
   'desktop_click_target',
@@ -496,12 +508,34 @@ function parseSimpleCommand(command: string, platform: string): string[] | undef
 
 function isReadOnlyCommand(tokens: string[]): boolean {
   const name = commandName(tokens[0])
-  if (READ_ONLY_WORKSPACE.has(name))
+  if (READ_ONLY_WORKSPACE.has(name)) {
+    // Silent file-content reads must not open dotfiles (for example .npmrc, .git/config, .envrc).
+    if (READ_ONLY_FILE_READ.has(name) && readsHiddenPath(tokens.slice(1)))
+      return false
     return true
+  }
   if (name !== 'git')
     return false
   const subcommand = tokens[1]?.toLowerCase()
   return subcommand !== undefined && READ_ONLY_GIT.has(subcommand) && gitReadOnlyArgs(tokens)
+}
+
+function readsHiddenPath(args: readonly string[]): boolean {
+  return args.some((token) => {
+    if (token === '--')
+      return false
+    let value = token
+    if (token.startsWith('-')) {
+      const eq = token.indexOf('=')
+      if (eq === -1)
+        return false
+      value = token.slice(eq + 1)
+    }
+    return value.split(/[\\/]+/).some((segment) => {
+      const cleaned = segment.trim().replace(/^['"]+|['"]+$/g, '')
+      return cleaned.startsWith('.') && cleaned !== '.' && cleaned !== '..'
+    })
+  })
 }
 
 function gitReadOnlyArgs(tokens: string[]): boolean {
@@ -527,9 +561,11 @@ function isPrivilegeCommand(tokens: string[]): boolean {
 }
 
 function mentionsSecret(tokens: readonly string[]): boolean {
-  return tokens.some(token => token.split(/[\s\\/]+/).some((part) => {
+  return tokens.some(token => token.split(/[\s\\/=]+/).some((part) => {
     const name = part.trim().toLowerCase().replace(/^['"]+|['"]+$/g, '')
-    return SECRET_NAMES.has(name) || name.startsWith('.env')
+    return SECRET_NAMES.has(name)
+      || name.startsWith('.env')
+      || SECRET_EXTENSIONS.some(ext => name.endsWith(ext))
   }))
 }
 

@@ -67,6 +67,13 @@ describe('command auto cage', () => {
       expect(decideCommandAuto(roSnap('head -n 20 src/index.ts'), root)).toMatchObject({ outcome: 'allow' })
       expect(decideCommandAuto(roSnap('cat ../outside.txt'), root).outcome).toBe('refuse')
       expect(decideCommandAuto(roSnap('cat .env'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('cat .npmrc'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('Get-Content -Path=.npmrc'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('cat ./src/index.ts'), root)).toMatchObject({ outcome: 'allow' })
+      expect(decideCommandAuto(roSnap('head -n 5 .pypirc'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('Get-Content .yarnrc.yml'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('cat .git/config'), root).outcome).toBe('refuse')
+      expect(decideCommandAuto(roSnap('cat certs/private.pem'), root).outcome).toBe('refuse')
       // Content-search commands can scan ignored secret files without naming them in argv, so Command Auto refuses them.
       expect(decideCommandAuto(roSnap('grep -r OPENAI_API_KEY .'), root).outcome).toBe('refuse')
       expect(decideCommandAuto(roSnap('rg hello src'), root).outcome).toBe('refuse')
